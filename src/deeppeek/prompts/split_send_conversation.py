@@ -68,6 +68,23 @@ ACKNOWLEDGMENT PHRASE
 The default template is `"this is part {i}/{n}, {ack}"`, with `{ack}`
 picked uniformly at random per part from `_ACK_VARIANTS`.
 
+HOLD-LAST FLAG (2026-11-17)
+===========================
+`--hold-last` runs the pipeline unchanged except for the final
+part: it still clears the composer, attaches the file chip, and
+types the prompt, but it stops there — no Enter, no reply-wait.
+The last part sits in the composer ready to be sent manually
+(e.g. after appending extra context or editing the prompt).
+
+The run still counts as successful (exit 0), and the last part
+is recorded in progress.json's `completed` list so that a plain
+`--resume_index_at` resume won't re-prepare it.  Use an explicit
+`--resume_index_at N` to force re-preparation of part N.
+
+If the last part is also in the resume skip_set (e.g. it was
+already completed in a prior run), the flag is a no-op for it —
+it is skipped, not held.
+
 USAGE
 =====
 
@@ -83,11 +100,15 @@ USAGE
     deeppeek prompt split_send_conversation conv.md --dry-run
     deeppeek prompt split_send_conversation conv.md --tab-id 42
 
+    deeppeek prompt split_send_conversation conv.md --hold-last
+       → same as default, but the final part is attached + typed
+         and left in the composer (no Enter).  Run exits 0.
+
     cd /tmp/deeppeek_split_send_xxxxxxxx
     deeppeek prompt split_send_conversation --resume_index_at 4
 
 Exit codes:
-    0  all parts sent successfully
+    0  all parts processed successfully (--hold-last counts as success)
     1  infrastructure failure (connection, bind, split)
     2  at least one part failed (after retries)
     3  argument error
@@ -474,6 +495,7 @@ def _send_one_part(
     upload_min_wait: float,
     enter_attempts: int,
     outstanding_watches: list[str],
+    hold: bool = False,
 ) -> dict:
     print(
         f"\n[send] part {idx}/{total}: {part_path.name} "
@@ -559,6 +581,29 @@ def _send_one_part(
                 print(f"  [ok]   attach", file=sys.stderr)
         else:
             print(f"  [ok]   {tag}", file=sys.stderr)
+
+    # ---- hold (optional): attach + type succeeded, skip enter+wait ----
+    #
+    # `--hold-last` uses this path so the final part sits in the
+    # composer without being submitted — the user can append extra
+    # context, tweak the prompt, or review before pressing Enter.
+    # Return success=True (the run counts as successful) but
+    # stage="held" so the caller can distinguish held from sent.
+    if hold:
+        print(
+            f"  [hold] last part ({idx}/{total}) prepared in "
+            f"composer — press Enter in the DeepSeek tab to send.",
+            file=sys.stderr,
+        )
+        return {
+            "success": True,
+            "stage": "held",
+            "reason": None,
+            "details": {
+                "held": True,
+                "attach_upload_wait": attach_result.get("upload_wait"),
+            },
+        }
 
     # ---- enter ----
     rc, result = broadcast_and_wait(
@@ -718,6 +763,7 @@ def _send_part_with_retry(
     upload_min_wait: float,
     enter_attempts: int,
     outstanding_watches: list[str],
+    hold: bool = False,
 ) -> dict:
     last_result: Optional[dict] = None
     max_attempts = retries + 1
@@ -753,6 +799,7 @@ def _send_part_with_retry(
             upload_min_wait=upload_min_wait,
             enter_attempts=enter_attempts,
             outstanding_watches=outstanding_watches,
+            hold=hold,
         )
         result["attempts"] = attempt
         last_result = result
@@ -1042,12 +1089,22 @@ def run(args: argparse.Namespace) -> int:
 
     if args.dry_run:
         for i, (p, t) in enumerate(zip(parts, texts), 1):
-            marker = " (SKIP)" if i in skip_set else ""
+            if i in skip_set:
+                marker = " (SKIP)"
+            elif args.hold_last and i == total:
+                marker = " (HELD)"
+            else:
+                marker = ""
             print(f"{p.name}\t{t}{marker}")
         send_count = total - len(skip_set)
+        held_note = (
+            "  (last part will be held, not sent)"
+            if (args.hold_last and total not in skip_set)
+            else ""
+        )
         print(
             f"\n[dry-run] {send_count} of {total} part(s) would be "
-            f"sent sequentially; nothing sent.",
+            f"processed sequentially; nothing sent.{held_note}",
             file=sys.stderr,
         )
         return 0
@@ -1116,6 +1173,7 @@ def run(args: argparse.Namespace) -> int:
             print(f"[ready] composer ready", file=sys.stderr)
 
             failures: list[dict] = []
+            held_part: Optional[int] = None
             for i, (part, text) in enumerate(zip(parts, texts), 1):
                 if i in skip_set:
                     print(
@@ -1128,6 +1186,7 @@ def run(args: argparse.Namespace) -> int:
                 progress["status"] = "sending"
                 _save_progress(ws, progress)
 
+                hold_this = bool(args.hold_last and i == total)
                 result = _send_part_with_retry(
                     server, part, i, total, text, tab_id,
                     retries=args.retries,
@@ -1143,6 +1202,7 @@ def run(args: argparse.Namespace) -> int:
                     upload_min_wait=args.upload_min_wait,
                     enter_attempts=args.enter_attempts,
                     outstanding_watches=outstanding_watches,
+                    hold=hold_this,
                 )
 
                 if not result["success"]:
@@ -1187,6 +1247,8 @@ def run(args: argparse.Namespace) -> int:
                 else:
                     completed.add(i)
                     progress["completed"] = sorted(completed)
+                    if (result.get("details") or {}).get("held"):
+                        held_part = i
                     progress["current"] = None
                     progress["status"] = "sending"
                     _save_progress(ws, progress)
@@ -1213,8 +1275,17 @@ def run(args: argparse.Namespace) -> int:
 
             print(file=sys.stderr)
             if not failures:
-                print(f"[done] all {total} part(s) sent.",
-                      file=sys.stderr)
+                if held_part is not None:
+                    print(
+                        f"[done] {total} part(s) processed; last "
+                        f"part ({held_part}/{total}) held in "
+                        f"composer (attached + typed, NOT sent).  "
+                        f"Press Enter in the DeepSeek tab to send it.",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(f"[done] all {total} part(s) sent.",
+                          file=sys.stderr)
                 return 0
 
             print(
@@ -1361,6 +1432,17 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="skip the reply-wait step entirely.",
     )
     p.add_argument(
+        "--hold-last", action="store_true",
+        help="prepare every part as usual, but for the final part "
+             "stop after attach + type — do NOT press Enter.  The "
+             "last part sits in the composer ready to be sent "
+             "manually (e.g. after appending extra context).  The "
+             "run still counts as successful; the held part is "
+             "recorded as completed so a plain --resume_index_at "
+             "won't re-prepare it (use --resume_index_at N to "
+             "force re-preparation).",
+    )
+    p.add_argument(
         "--upload-timeout", type=float, default=30.0, metavar="SECONDS",
         help="max wait for a file chip to finish uploading "
              "(default: 30).",
@@ -1413,6 +1495,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--dry-run", action="store_true",
         help="split (or use existing parts) but don't send; print the "
              "plan — with `(SKIP)` markers for parts that resume mode "
-             "would skip — and exit.",
+             "would skip, and `(HELD)` for the last part when "
+             "--hold-last is set — and exit.",
     )
     p.set_defaults(func=run)

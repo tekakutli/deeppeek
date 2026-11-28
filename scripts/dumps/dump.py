@@ -52,10 +52,20 @@ dumped files appear, and only the directories that lead to them.  The
 offset path itself shows up as ordinary nested directories under the
 project root, so you still see where in the project the dump comes from.
 
--s/--sizes appends `ls -lh`-style sizes to every tree entry.  Files show
-their own size; directories show the recursive total of everything
-beneath them; the root line shows the grand total.  Purely a rendering
-change — file selection is unaffected.
+-s/--sizes appends `ls -lh`-style sizes and line counts to every tree
+entry, in the form `[<size>, <lines>L]`.  Files show their own size and
+line count; directories show the recursive totals of everything beneath
+them; the root line shows the grand totals.  Purely a rendering change —
+file selection is unaffected.
+
+-S/--print-sizes computes the same per-entry stats as -s but prints them
+as a separate tree on stdout rather than embedding them in the dump
+file's DIRECTORY TREE section.  Useful when you want a sized tree for
+inspection without altering the dump content that gets fed to aider.  In
+file-output mode the "Total lines" summary then moves to stderr, so
+stdout carries only the sized tree (handy for `> tree.txt`).  Ignored
+when the dump itself goes to stdout (-o -), since there is no separate
+file to keep the plain tree in.
 
 Files whose own content *looks like another dump* — i.e. contains a
 `=====...=====\nFILE i/N: ...` block header at line start — are skipped
@@ -186,31 +196,12 @@ DEFAULT_TREE_EXCLUDE_DIRS = [".git", "__pycache__", ".venv", "venv", "node_modul
 # Directory names whitelist: if NON-EMPTY, only descend into subdirectories
 # whose basename is in this list.
 DEFAULT_INCLUDE_DIRS = []
-# DEFAULT_INCLUDE_DIRS = ['inpaint', 'interceptor', 'board', 'pg_comfy', 'pgkit', 'segment',]
-# DEFAULT_INCLUDE_DIRS = ["inpaint", "pgkit", "pg_comfy", "board", "interceptor",]
-# DEFAULT_INCLUDE_DIRS = ["inpaint", "pgkit", "pg_comfy", "multimask", "interceptor",]
-# DEFAULT_INCLUDE_DIRS = ['remote_cli','remote_panel',]
-# DEFAULT_INCLUDE_DIRS = ["inpaint", "pgkit", "pg_comfy", "cable", 'remote_cli','remote_panel',]
-# DEFAULT_INCLUDE_DIRS = ['pgkit', 'pg_comfy', 'multimask', 'inpaint', 'kritomatic_nodes', 'layout',]
-# DEFAULT_INCLUDE_DIRS = ['segment','text_boxes', 'pair']
-# DEFAULT_INCLUDE_DIRS = ['interceptor',]
-# DEFAULT_INCLUDE_DIRS = ["inpaint", "pgkit", "pg_comfy", "board", "text_wall", "multimask", 'remote_cli','remote_panel', 'room', 'interceptor', 'cone', 'segment','text_boxes','cable']
-# DEFAULT_INCLUDE_DIRS = ["layout", "pgkit", "pg_comfy", "inpaint", ]
-# DEFAULT_INCLUDE_DIRS = ['pgkit', 'pg_comfy', 'magi', 'layout',]
-# DEFAULT_INCLUDE_DIRS = ['controlnets', 'pgkit', 'pg_comfy', 'inpaint', ]
-# DEFAULT_INCLUDE_DIRS = ['controlnets', 'pgkit', 'pg_comfy', 'segment', 'layout', 'magi']
-# DEFAULT_INCLUDE_DIRS = ['multimask', 'inpaint', 'controlnets', 'interceptor',]
-#
-# DEFAULT_INCLUDE_DIRS = ['multimask', 'segment', 'controlnets', 'layout', 'magi', 'inpaint', 'pg_comfy', 'pgkit',]
-# DEFAULT_INCLUDE_DIRS = ['segment', 'inpaint', 'pgkit',]
-# DEFAULT_INCLUDE_DIRS = ['outpaint', 'layout', ]
-# DEFAULT_INCLUDE_DIRS = ['inpaint',]
 # DEFAULT_INCLUDE_DIRS = ['controlnets', 'pg_comfy', 'pgkit', 'remote_panel', 'pgruntime',]
 # DEFAULT_INCLUDE_DIRS = ['controlnets', 'workbench', 'remote_panel', 'outpaint', 'pgkit']
 # DEFAULT_INCLUDE_DIRS = ['inpaint', 'pgruntime', 'layout',]
 # DEFAULT_INCLUDE_DIRS = ['interceptor', 'outpaint',]
-
-
+# DEFAULT_INCLUDE_DIRS = ['pgruntime', 'controlnets', 'workbench', 'magi',]
+# DEFAULT_INCLUDE_DIRS = ['pgruntime', 'controlnets', ]
 
 # Filename substrings whitelist: if NON-EMPTY, a file is only kept when its
 # filename contains AT LEAST ONE of these substrings.
@@ -222,7 +213,7 @@ DEFAULT_INCLUDE_FILE_SUBSTRINGS = []
 
 # Filename substrings blacklist: if a filename contains ANY of these, the
 # file is skipped.
-DEFAULT_EXCLUDE_FILE_SUBSTRINGS = [".aider.model.metadata.json", ".aider.chat.history.md","project_dump", "shrinking", 'EMISSION', 'README.md','last.md',]
+DEFAULT_EXCLUDE_FILE_SUBSTRINGS = [".aider.model.metadata.json", ".aider.chat.history.md","project_dump", 'EMISSION', 'README.md','last.md',]
 # ---------------------------------------------------------------------------
 
 HEADER = "=" * 70
@@ -277,36 +268,64 @@ def _format_size(nbytes: int) -> str:
     return f"{value:.1f}E"
 
 
-def _compute_tree_sizes(
+def _count_file_lines(path: Path) -> int:
+    """Count lines in a text file the same way the dump summary does.
+
+    Uses `str.splitlines()`, so `"a\nb\n"` and `"a\nb"` both count as 2,
+    an empty file counts as 0, and CRLF / lone-CR files behave sensibly.
+    Read errors yield 0 rather than raising — a tree dump should never
+    fail because one file vanished or became unreadable between scan
+    and render.
+    """
+    try:
+        content = path.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return 0
+    return len(content.splitlines())
+
+
+def _compute_tree_stats(
     node: dict,
     root_path: Path,
     rel_parts: tuple,
     sizes: dict,
-) -> int:
-    """Fill `sizes` (rel_parts -> bytes) for every file and directory in
-    `node`, and return the subtree's total bytes.
+    line_counts: dict,
+) -> tuple[int, int]:
+    """Fill `sizes` and `line_counts` for every entry in `node`.
 
-    Directory entries get the *recursive* sum of everything beneath them;
-    file entries get their own `st_size`.  Files that fail to stat (deleted
-    between scan and render, permission error, …) contribute 0 bytes and
-    never raise.
+    Directory entries get the recursive sum of everything beneath them;
+    file entries get their own `st_size` and line count.  Files that fail
+    to stat / read (deleted between scan and render, permission error, …)
+    contribute 0 bytes / 0 lines and never raise.
+
+    Returns `(total_bytes, total_lines)` for the subtree rooted at
+    `rel_parts`.
     """
-    total = 0
+    total_bytes = 0
+    total_lines = 0
     for f in node.get(_FILES, []):
         name = f[0] if isinstance(f, tuple) else f
+        full = root_path.joinpath(*rel_parts, name)
         try:
-            sz = root_path.joinpath(*rel_parts, name).stat().st_size
+            sz = full.stat().st_size
         except OSError:
             sz = 0
+        ln = _count_file_lines(full)
         sizes[rel_parts + (name,)] = sz
-        total += sz
+        line_counts[rel_parts + (name,)] = ln
+        total_bytes += sz
+        total_lines += ln
     for d, sub in node.items():
         if d == _FILES:
             continue
-        sub_total = _compute_tree_sizes(sub, root_path, rel_parts + (d,), sizes)
-        sizes[rel_parts + (d,)] = sub_total
-        total += sub_total
-    return total
+        sub_bytes, sub_lines = _compute_tree_stats(
+            sub, root_path, rel_parts + (d,), sizes, line_counts
+        )
+        sizes[rel_parts + (d,)] = sub_bytes
+        line_counts[rel_parts + (d,)] = sub_lines
+        total_bytes += sub_bytes
+        total_lines += sub_lines
+    return total_bytes, total_lines
 
 
 def dir_matches(rel_dir: Path, name: str, patterns: list[str]) -> bool:
@@ -399,6 +418,7 @@ def _render_tree(
     node: dict,
     prefix: str,
     sizes: dict | None = None,
+    line_counts: dict | None = None,
     rel_parts: tuple = (),
 ) -> list[str]:
     lines: list[str] = []
@@ -426,20 +446,25 @@ def _render_tree(
         last = i == len(entries) - 1
         connector = "└── " if last else "├── "
 
-        size_suffix = ""
+        stat_suffix = ""
         if sizes is not None:
             sz = sizes.get(rel_parts + (name,), 0)
-            size_suffix = "  [" + _format_size(sz) + "]"
+            if line_counts is not None:
+                lc = line_counts.get(rel_parts + (name,), 0)
+                stat_suffix = f"  [{_format_size(sz)}, {lc}L]"
+            else:
+                stat_suffix = "  [" + _format_size(sz) + "]"
 
         if is_dir:
-            lines.append(prefix + connector + name + "/" + size_suffix)
+            lines.append(prefix + connector + name + "/" + stat_suffix)
             extension = "    " if last else "│   "
             lines.extend(_render_tree(
-                node[name], prefix + extension, sizes, rel_parts + (name,)
+                node[name], prefix + extension, sizes, line_counts,
+                rel_parts + (name,),
             ))
         else:
             suffix = "" if is_included else "  [skip]"
-            lines.append(prefix + connector + name + suffix + size_suffix)
+            lines.append(prefix + connector + name + suffix + stat_suffix)
     return lines
 
 
@@ -566,13 +591,15 @@ def render_tree(
     """Return a unix-`tree`-style rendering of a tree dict.
 
     When `show_sizes=True` and `root_path` is provided, every entry gets a
-    `  [<human size>]` suffix.  Directories show the recursive total of
-    everything below them; the root label line shows the grand total.
+    `  [<human size>, <lines>L]` suffix.  Directories show the recursive
+    totals of everything below them; the root label line shows the grand
+    totals for the whole tree.
     """
     if label in ("", "."):
         label = "."
 
     sizes: dict | None = None
+    line_counts: dict | None = None
     root_suffix = ""
     if show_sizes and root_path is not None:
         try:
@@ -580,11 +607,14 @@ def render_tree(
         except OSError:
             root_abs = Path(root_path)
         sizes = {}
-        total = _compute_tree_sizes(tree, root_abs, (), sizes)
-        root_suffix = "  [" + _format_size(total) + "]"
+        line_counts = {}
+        total_bytes, total_lines = _compute_tree_stats(
+            tree, root_abs, (), sizes, line_counts
+        )
+        root_suffix = f"  [{_format_size(total_bytes)}, {total_lines}L]"
 
     lines = [label + "/" + root_suffix]
-    lines.extend(_render_tree(tree, "", sizes, ()))
+    lines.extend(_render_tree(tree, "", sizes, line_counts, ()))
     return "\n".join(lines)
 
 
@@ -751,12 +781,25 @@ def main() -> int:
     )
     parser.add_argument(
         "-s", "--sizes", action="store_true", default=False,
-        help=("Append human-readable file sizes to every DIRECTORY TREE "
-              "entry, formatted like `ls -lh`.  Directory entries show "
-              "the recursive total of all contained files, and the root "
-              "line shows the grand total.  Requires a tree to be "
+        help=("Append human-readable sizes and line counts to every "
+              "DIRECTORY TREE entry, formatted like "
+              "`[<size>, <lines>L]`.  Sizes follow `ls -lh` rules; line "
+              "counts use `str.splitlines()` semantics (matching the "
+              "dump's own Total lines summary).  Directory entries show "
+              "the recursive totals of everything contained; the root "
+              "line shows the grand totals.  Requires a tree to be "
               "rendered (i.e. -r or -t in scan mode).  Does not affect "
               "which files are dumped."),
+    )
+    parser.add_argument(
+        "-S", "--print-sizes", action="store_true", default=False,
+        help=("Compute the same per-entry sizes and line counts as -s, "
+              "but render them as a separate tree on stdout instead of "
+              "embedding them in the dump file's DIRECTORY TREE section.  "
+              "Leaves the dump's own tree unannotated (unless -s is also "
+              "given), so it can be inspected separately without changing "
+              "what gets fed to aider.  Ignored when the dump itself goes "
+              "to stdout (-o -)."),
     )
     parser.add_argument(
         "--as-read-args", action="store_true", default=False,
@@ -911,6 +954,14 @@ def main() -> int:
         print("warning: --sizes has no effect without a tree section "
               "(enable -r or -t)", file=sys.stderr)
 
+    if args.print_sizes:
+        if not recursive:
+            print("warning: --print-sizes has no effect without a tree "
+                  "section (enable -r or -t)", file=sys.stderr)
+        elif to_stdout:
+            print("warning: --print-sizes has no effect with -o - "
+                  "(dump already goes to stdout)", file=sys.stderr)
+
     total = len(files)
     scanned_dir = Path(os.path.abspath(str(tree_root)))
 
@@ -965,6 +1016,22 @@ def main() -> int:
         ) + "\n")
         fh.write("```\n\n")
 
+        # -S/--print-sizes: render a *second* copy of the same tree,
+        # this time always with sizes + line counts, straight to stdout.
+        # The file's tree above keeps whatever -s decided (unannotated
+        # unless -s was passed); the stdout copy is purely diagnostic.
+        # Skipped when the dump itself is going to stdout (-o -), since
+        # there would be no clean separation between the two.
+        if args.print_sizes and not to_stdout:
+            stdout_tree = render_tree(
+                tree, str(tree_root),
+                root_path=tree_root, show_sizes=True,
+            )
+            print("=== DIRECTORY TREE (with sizes and line counts) ===",
+                  file=sys.stderr)
+            print(stdout_tree)
+            print(file=sys.stderr)
+
     if not tree_only:
         if args.files:
             display_fn = lambda f: os.path.relpath(str(f), str(scanned_dir))
@@ -985,7 +1052,11 @@ def main() -> int:
     else:
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(content, encoding="utf-8")
-        print(f"Total lines in output: {line_count}", file=sys.stdout)
+        # When -S has already occupied stdout with the sized tree, push
+        # the "Total lines" summary to stderr so stdout stays a clean,
+        # pipeable tree.  Otherwise preserve the original behaviour.
+        summary_stream = sys.stderr if args.print_sizes else sys.stdout
+        print(f"Total lines in output: {line_count}", file=summary_stream)
         target = str(out)
 
     if tree_only:

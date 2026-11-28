@@ -133,6 +133,30 @@ _EXT_BY_LANG = {
 }
 
 
+# Bare extension names (no leading dot) recognised as file
+# extensions when they appear as the last dotted component of a
+# module reference.  Derived from `_EXT_BY_LANG` so the two stay
+# in sync, plus a hand-picked set matching the whitelist in
+# `_split_dotted_path` for extensions whose leading dot makes
+# them non-identifiers (e.g. `c++`).
+#
+# This set answers: "could this trailing token be a file
+# extension rather than a module name?"  It deliberately does NOT
+# contain normal English words (main, util, core, write, …), so
+# `pkg.module.write — ...` still yields stem "write".  It DOES
+# contain two-to-four-letter language abbreviations that look like
+# identifiers ("py", "js", "md", "go", …) but in docstring prose
+# almost always mark a filename extension.
+_KNOWN_SOURCE_EXTENSIONS = frozenset(
+    ext.lstrip(".").lower() for ext in _EXT_BY_LANG.values()
+) | frozenset({
+    "py", "js", "mjs", "cjs", "jsx", "ts", "tsx",
+    "md", "html", "css", "json", "yaml", "yml", "toml",
+    "sh", "bash", "rs", "go", "rb", "php", "java",
+    "kt", "swift", "dart", "sql",
+})
+
+
 # Separators between a module reference and its description, in the
 # project's conventional docstring shape:
 #     recover.write — Pass 9 (write files, manifest, warnings).
@@ -217,6 +241,16 @@ def _stem_from_module_reference(line: str) -> Optional[str]:
     """Given a candidate first line like `pkg.module.write — Pass 9 ...`,
     return the *stem* of the leaf module (`"write"`).
 
+    Handles the two shapes that appear in this project's docstrings:
+
+      · `pkg.module.write — description`      → `"write"`
+        A dotted module path whose leaf is the stem.
+
+      · `workbench_html.py — description`     → `"workbench_html"`
+        A filename with a trailing source extension.  The
+        extension is stripped so the caller can re-append it
+        without producing `py.py`.
+
     Returns None when the line doesn't follow the
     `dotted.ident — separator — rest` shape.
 
@@ -225,15 +259,17 @@ def _stem_from_module_reference(line: str) -> Optional[str]:
       1. Split the line at the first occurrence of any known
          separator.
       2. Left of the separator must be a dotted identifier chain
-         (each part is a valid Python identifier).
+         (each part is a valid Python identifier, with a trailing
+         extension component permitted).
       3. Right of the separator must be non-empty (we're not
          accepting bare `foo.bar` with no description, because that
          shape is too likely to be prose).
 
     The last component of the dotted chain becomes the filename
-    stem.  `pkg.module.write — ...` → `write`.  `module.write
-    — ...` → `write`.  `foo.py — ...` → `foo` (the leaf already
-    carries an extension; the stem trims it).
+    stem, *unless* it is a known source extension — in which case
+    the second-to-last component is the stem.  `pkg.module.write
+    — ...` → `write`;  `workbench_html.py — ...` → `workbench_html`;
+    `commands/hijack.py — ...` → `hijack`.
     """
     for sep in _MODULE_SEPARATORS:
         if sep not in line:
@@ -246,19 +282,26 @@ def _stem_from_module_reference(line: str) -> Optional[str]:
         parts = _split_dotted_path(left)
         if parts is None:
             continue
-        leaf = parts[-1]
-        # Trailing ".py" on the leaf: strip it.  `foo.bar.py` is
-        # ambiguous — could be a dotted module with extension; only
-        # strip when the leaf has a *known* source extension.
-        if "." in leaf:
-            stem, ext = leaf.rsplit(".", 1)
-            if ext.lower() in _EXT_BY_LANG.values() or ext.lower() in {
-                "py", "js", "ts", "md", "json",
-            }:
-                return stem
-            # Unknown trailing extension; not a filename.
-            return None
-        return leaf
+
+        # Filename-with-extension shape: `workbench_html.py`,
+        # `commands/hijack.py`.  `_split_dotted_path` has already
+        # split on every `.`, so `parts[-1]` is the extension
+        # token and `parts[-2]` is the real stem.
+        #
+        # This branch is load-bearing: without it, a docstring
+        # first line of `workbench_html.py — assemble the
+        # workbench's HTML page.` yields stem `"py"`, and
+        # `_derive_filename_from_python` appends `.py` to get
+        # `"py.py"` — the exact bug this branch exists to fix.
+        #
+        # Requiring `len(parts) >= 2` keeps the bare-reference
+        # case (`module — desc`) on the old path: `parts` is a
+        # single-element list, `parts[-1]` is not treated as an
+        # extension, and the stem is the module name.
+        if (len(parts) >= 2
+                and parts[-1].lower() in _KNOWN_SOURCE_EXTENSIONS):
+            return parts[-2]
+        return parts[-1]
     return None
 
 
@@ -274,6 +317,10 @@ def _split_dotted_path(text: str) -> Optional[list]:
     `foo bar` → None (contains a space)
     `1.2` → None (digits aren't identifiers)
     `self.foo` → `["self", "foo"]` (accepted — treat as hint)
+    `workbench_html.py` → `["workbench_html", "py"]`
+        (the trailing `py` is a valid identifier, so it survives
+        this split; `_stem_from_module_reference` is where the
+        extension-vs-stem decision is made)
     """
     if not text:
         return None
