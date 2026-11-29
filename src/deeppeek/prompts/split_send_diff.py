@@ -32,7 +32,7 @@ SPLIT MODE
 `diff_split.py` is invoked without a mode flag by default, which uses
 its fit mode: greedy packing from the top of the diff, splitting at
 the least-disruptive boundary available, with a hard byte limit of
-125 KiB per part.  See diff_split.py's docstring for the full
+120 KiB per part.  See diff_split.py's docstring for the full
 decision tree (file → hunk → change-block → line → char).
 
 To override:
@@ -84,7 +84,7 @@ USAGE
 =====
 
     deeppeek prompt split_send_diff /path/to/diff.txt
-       → splits to fit under 125 KiB per part (default)
+       → splits to fit under 120 KiB per part (default)
 
     deeppeek prompt split_send_diff diff.txt -n 9
        → target 9 parts
@@ -1308,7 +1308,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "split_send_diff",
         help="Split a unified diff into parts under a hard byte limit "
-             "(default 125 KiB) and send each part sequentially with "
+             "(default 120 KiB) and send each part sequentially with "
              "a short ack prompt.  Splitting preserves semantic units: "
              "file boundaries first, then hunk boundaries, then "
              "change-block boundaries, then line boundaries.  A single "
@@ -1337,7 +1337,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     mode_group.add_argument(
         "--max-part-bytes", type=int, default=None, metavar="N",
         help="hard byte limit per part.  Default: the constant "
-             "DEFAULT_MAX_PART_BYTES in diff_split.py (125 KiB).",
+             "DEFAULT_MAX_PART_BYTES in diff_split.py (120 KiB).",
     )
 
     p.add_argument(

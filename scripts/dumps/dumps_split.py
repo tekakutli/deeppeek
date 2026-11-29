@@ -65,7 +65,7 @@ next to the input dump, or into `-o DIR` if given.
 
 Usage
 =====
-    dumps_split.py project_dump_foo.md                # fit to 125 KiB (default)
+    dumps_split.py project_dump_foo.md                # fit to 120 KiB (default)
     dumps_split.py project_dump_foo.md -n 9           # fixed count (old default)
     dumps_split.py project_dump_foo.md --target-lines 5000
     dumps_split.py project_dump_foo.md --max-part-bytes 200000
@@ -103,14 +103,14 @@ DEFAULT_TARGET_LINES = None
 # banner + preamble + per-file header + content + closer is written
 # to disk.
 #
-# 125 KiB = 128_000 bytes.  This is the value used by the DeepSeek
+# 120 KiB = 122_880 bytes.  This is the value used by the DeepSeek
 # upload path — parts larger than this are rejected by the composer.
 # CHANGE THIS CONSTANT (or pass --max-part-bytes at CLI) to adjust the
 # limit; nothing else in the codebase hardcodes a size.
 #
 # Set to 0 or None to disable fit mode (fit becomes an explicit
 # `--max-part-bytes` opt-in instead of the default).
-DEFAULT_MAX_PART_BYTES = 125 * 1024
+DEFAULT_MAX_PART_BYTES = 120 * 1024
 
 # How each part's DIRECTORY TREE is rendered.  CLI --tree still overrides.
 #   "rebuild"  show only the files contained in this part (default)

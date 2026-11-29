@@ -66,7 +66,7 @@ USAGE
 =====
 
     conversation_split.py conversation1.md --handles
-       → fit to < 125 KiB per part, with handle markers
+       → fit to < 120 KiB per part, with handle markers
 
     conversation_split.py conversation1.md --max-part-bytes 200000
        → fit to < 200 KB, no handles (pure slices)
@@ -89,7 +89,7 @@ from pathlib import Path
 # CONFIGURATION
 # ---------------------------------------------------------------------------
 
-DEFAULT_MAX_PART_BYTES = 125 * 1024
+DEFAULT_MAX_PART_BYTES = 120 * 1024
 
 # Conservative upper bound on the byte overhead added by a matched pair of
 # handle markers (`start of part ...` + `end of part ...`).  Measured worst
@@ -337,9 +337,6 @@ def _coalesce(chunks: list[str], limit: int) -> list[str]:
     recursive remainder).  Rejoining adjacent chunks when they fit
     together removes those orphans without changing the byte-for-byte
     content or exceeding the per-chunk limit.
-
-    Example: splitting [98K, 272B, 201B, 125K, 3K, 51K] with limit
-    128,000 gives [98.5K, 125K, 54K] — three clean parts.
     """
     cleaned = [c for c in chunks if c]
     if len(cleaned) <= 1:

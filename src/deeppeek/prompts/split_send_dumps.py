@@ -31,7 +31,7 @@ SPLIT MODE (2026-11-15, sixth iteration)
 Previously, `split_send_dumps.py` forced `-n 9` unless the user passed
 `-n` or `--target-lines`.  Now it defers to `dumps_split.py`'s
 fit-parts default: the split tool computes how many parts are
-needed so every chunk is under `DEFAULT_MAX_PART_BYTES` (125 KiB),
+needed so every chunk is under `DEFAULT_MAX_PART_BYTES` (120 KiB),
 checks the largest chunk, and increments parts count until the
 whole set fits.
 
@@ -114,7 +114,7 @@ USAGE
 =====
 
     deeppeek prompt split_send_dumps /path/to/dump.md
-       → splits to fit under 125 KiB per part (default)
+       → splits to fit under 120 KiB per part (default)
 
     deeppeek prompt split_send_dumps dump.md -n 9
        → explicit 9 parts
@@ -1489,7 +1489,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="Split a dump file into parts and send each part "
              "sequentially to DeepSeek with a short ack prompt.  "
              "By default uses fit-parts mode (each part under "
-             "125 KiB); override with -n, --target-lines, or "
+             "120 KiB); override with -n, --target-lines, or "
              "--max-part-bytes.  When run from inside an existing "
              "split_send_dumps workspace, FILE may be omitted and the "
              "workspace's parts are used directly.",
@@ -1515,7 +1515,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--max-part-bytes", type=int, default=None, metavar="N",
         help="fit mode with a custom byte limit.  Default: the "
              "constant DEFAULT_MAX_PART_BYTES in dumps_split.py "
-             "(125 KiB).  Parts are iteratively recomputed with "
+             "(120 KiB).  Parts are iteratively recomputed with "
              "more splits until every part is smaller than N.",
     )
 

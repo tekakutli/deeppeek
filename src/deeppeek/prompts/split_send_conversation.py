@@ -32,7 +32,7 @@ SPLIT MODE
 `conversation_split.py` is invoked without a mode flag by default,
 which uses its fit mode: greedy packing from the start of the
 conversation, splitting at the least disruptive boundary available,
-with a hard byte limit of 125 KiB per part.  See conversation_split.py's
+with a hard byte limit of 120 KiB per part.  See conversation_split.py's
 docstring for the full decision tree.
 
 To override:
@@ -89,7 +89,7 @@ USAGE
 =====
 
     deeppeek prompt split_send_conversation /path/to/conversation1.md
-       → splits to fit under 125 KiB per part (default)
+       → splits to fit under 120 KiB per part (default)
 
     deeppeek prompt split_send_conversation conv.md -n 9
        → target 9 parts
@@ -1334,7 +1334,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "split_send_conversation",
         help="Split a conversation markdown into parts under a hard "
-             "byte limit (default 125 KiB) and send each part "
+             "byte limit (default 120 KiB) and send each part "
              "sequentially with a short ack prompt.  Splitting uses "
              "a priority-ordered decision tree (turn pairs first, "
              "then speaker blocks, then sub-blocks, paragraphs, "
@@ -1363,7 +1363,7 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--max-part-bytes", type=int, default=None, metavar="N",
         help="hard byte limit per part.  Default: the constant "
              "DEFAULT_MAX_PART_BYTES in conversation_split.py "
-             "(125 KiB).",
+             "(120 KiB).",
     )
 
     p.add_argument(

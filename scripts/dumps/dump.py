@@ -202,6 +202,8 @@ DEFAULT_INCLUDE_DIRS = []
 # DEFAULT_INCLUDE_DIRS = ['interceptor', 'outpaint',]
 # DEFAULT_INCLUDE_DIRS = ['pgruntime', 'controlnets', 'workbench', 'magi',]
 # DEFAULT_INCLUDE_DIRS = ['pgruntime', 'controlnets', ]
+# DEFAULT_INCLUDE_DIRS = ['rmbg', 'outpaint', ]
+
 
 # Filename substrings whitelist: if NON-EMPTY, a file is only kept when its
 # filename contains AT LEAST ONE of these substrings.

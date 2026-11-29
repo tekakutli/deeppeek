@@ -39,7 +39,7 @@ independently.  `\\ No newline at end of file` markers stay attached
 to the line they annotate — the split point is never placed between
 such a marker and its preceding line.
 
-Default limit: 128000 bytes (125 KiB, matching dumps_split.py and
+Default limit: 122880 bytes (120 KiB, matching dumps_split.py and
 conversation_split.py).
 
 ROBUSTNESS PARITY WITH conversation_split.py
@@ -66,7 +66,7 @@ import sys
 from pathlib import Path
 
 
-DEFAULT_MAX_PART_BYTES = 125 * 1024  # 125 KiB, matching the siblings
+DEFAULT_MAX_PART_BYTES = 120 * 1024  # 120 KiB, matching the siblings
 
 # `@@ -<os>[,<oc>] +<ns>[,<nc>] @@<context>` — the counts default to
 # 1 when omitted (unified-diff spec); 0 must be explicit.

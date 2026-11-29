@@ -59,6 +59,10 @@ const CONTEXT_MENU_ACTIONS = {
     title: "Translate / fix English",
     nativeScript: "translate_or_fix_clipboard",
   },
+  "summarize_to_pastebin": {
+    title: "Summarize",
+    nativeScript: "summarize_to_pastebin",
+  },
 };
 
 // ---- context menu registration -----------------------------------
