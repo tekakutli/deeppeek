@@ -9,7 +9,7 @@
       "strict_min_version": "115.0"
     }
   },
-  "permissions": ["scripting", "activeTab", "storage", "unlimitedStorage", "contextualIdentities", "cookies", "tabs"],
+  "permissions": ["scripting", "activeTab", "storage", "unlimitedStorage", "contextualIdentities", "cookies", "tabs", "menus", "clipboardWrite"],
   "host_permissions": [
     "https://chat.deepseek.com/*",
     "https://chat.qwen.ai/*",
@@ -29,11 +29,16 @@
       "bg-watchdog.js",
       "bg-fire.js",
       "bg-tabs.js",
+      "bg-contextmenu.js",
       "bg-main.js"
     ]
   },
   "action": {
     "default_title": "Send chat to dsx"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   },
   "content_scripts": [
     {

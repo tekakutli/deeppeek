@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>DeepSeek Exporter — Options</title>
+  <style>
+    body {
+      font-family: system-ui, sans-serif;
+      max-width: 600px;
+      margin: 32px auto;
+      padding: 0 16px;
+      color: #202124;
+    }
+    h1 { font-size: 20px; margin-bottom: 4px; }
+    p.lede { color: #5f6368; margin-top: 0; margin-bottom: 24px; }
+    label { display: block; margin-top: 16px; font-weight: 600; }
+    input {
+      width: 100%;
+      padding: 8px 10px;
+      margin-top: 4px;
+      border: 1px solid #dadce0;
+      border-radius: 4px;
+      font-size: 14px;
+      box-sizing: border-box;
+      background: white;
+    }
+    input[type="number"] { width: 160px; }
+    .hint { color: #5f6368; font-size: 12px; margin-top: 4px; }
+    .hint code { background: #f1f3f4; padding: 1px 4px; border-radius: 3px; }
+    .row { display: flex; gap: 8px; align-items: flex-end; }
+    .row > input { flex: 1; }
+    .row > button {
+      padding: 8px 14px;
+      background: #f1f3f4;
+      color: #202124;
+      border: 1px solid #dadce0;
+      border-radius: 4px;
+      font-size: 13px;
+      cursor: pointer;
+      white-space: nowrap;
+      margin-top: 4px;
+    }
+    .row > button:hover { background: #e8eaed; }
+    .row > button:disabled { opacity: 0.55; cursor: default; }
+    #saveRow { margin-top: 24px; }
+    #saveBtn {
+      padding: 8px 18px;
+      background: #1a73e8;
+      color: white;
+      border: none;
+      border-radius: 4px;
+      font-size: 14px;
+      cursor: pointer;
+    }
+    #saveBtn:hover { background: #1557b0; }
+    #status { margin-left: 12px; color: #188038; font-size: 13px; }
+  </style>
+</head>
+<body>
+  <h1>DeepSeek Exporter</h1>
+  <p class="lede">
+    Right-click any text selection → <b>DeepSeek</b> submenu →
+    an action.  The action builds a prompt, sends it to the
+    OpenAI-compatible endpoint below (llama-swap), and routes the
+    reply to its configured sink (e.g. the clipboard).
+  </p>
+
+  <form id="config-form">
+    <label for="llmUrl">LLM endpoint URL</label>
+    <input id="llmUrl" type="text" required
+           placeholder="http://127.0.0.1:6006/v1/chat/completions">
+    <div class="hint">
+      OpenAI-compatible <code>/v1/chat/completions</code>.  Default is
+      llama-swap on port 6006.  Remote hosts must also be listed in
+      <code>host_permissions</code> in <code>manifest.json</code>.
+    </div>
+
+    <label for="llmModel">Model name</label>
+    <div class="row">
+      <input id="llmModel" type="text" required list="llmModelOptions"
+             placeholder="(click Fetch to list llama-swap's models)">
+      <button type="button" id="fetchModelsBtn">Fetch</button>
+    </div>
+    <datalist id="llmModelOptions"></datalist>
+    <div class="hint">
+      Required.  llama-swap rejects requests without one
+      (<code>404 no model id could be identified</code>).  Use the
+      same alias your <code>deeppeek answer</code> command works
+      with — click <b>Fetch</b> to list them from
+      <code>/v1/models</code>.
+    </div>
+
+    <label for="llmApiKey">API key</label>
+    <input id="llmApiKey" type="password"
+           placeholder="(leave blank for no Authorization header)">
+    <div class="hint">
+      Sent as <code>Authorization: Bearer &lt;key&gt;</code>.  Stored
+      in <code>browser.storage.local</code>.
+    </div>
+
+    <label for="llmTimeoutMs">Timeout (ms)</label>
+    <input id="llmTimeoutMs" type="number" min="1000" step="1000">
+
+    <div id="saveRow">
+      <button type="submit" id="saveBtn">Save</button>
+      <span id="status"></span>
+    </div>
+  </form>
+
+  <script src="options.js"></script>
+</body>
+</html>
