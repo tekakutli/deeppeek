@@ -147,6 +147,17 @@ def _peek_flag_value(argv, flag, default=None):
 
 
 def main(argv=None) -> int:
+    # Best-effort, transparent setup for the DSX browser extension:
+    # write the Firefox native-messaging manifest on first use so
+    # the user never runs a separate install step.  No-op if Firefox
+    # isn't present or the manifest is already current.  Wrapped in
+    # try/except so it can never break the CLI.
+    try:
+        from .extension.native.install import ensure_installed
+        ensure_installed(quiet=True)
+    except Exception:
+        pass
+
     argv = sys.argv[1:] if argv is None else list(argv)
 
     verbose = False

@@ -1,27 +1,14 @@
 // Options page for the right-click DeepSeek submenu.  Writes to
 // browser.storage.local; bg-contextmenu.js reads from there on
 // every click, so no extension reload is needed after Save.
-//
-// Defaults mirror src/deeppeek/llm/client.py:
-//   DEFAULT_LLM_URL   = http://localhost:6006/v1/chat/completions
-//                       (we use 127.0.0.1 — same socket via
-//                        `llama-swap --listen :6006`, and
-//                        127.0.0.1 is already in host_permissions)
-//   DEFAULT_LLM_MODEL = qwen3.5-35b-heretic-mtp-mini
-//   DEFAULT_LLM_TIMEOUT = None (no timeout)
-//                       (we use 180000 ms — matches
-//                        DEFAULT_PROBE_TIMEOUT, gives cold-start
-//                        headroom without waiting forever)
 
 const DEFAULT_URL = "http://127.0.0.1:6006/v1/chat/completions";
-const DEFAULT_MODEL = "qwen3.5-35b-heretic-mtp-mini";
-const DEFAULT_TIMEOUT_MS = 180000;
 
 const DEFAULTS = {
   llmUrl: DEFAULT_URL,
-  llmModel: DEFAULT_MODEL,
+  llmModel: "",
   llmApiKey: "",
-  llmTimeoutMs: DEFAULT_TIMEOUT_MS,
+  llmTimeoutMs: 120000,
 };
 
 function _setStatus(text, ok) {
@@ -93,9 +80,9 @@ async function fetchModels() {
       dl.appendChild(opt);
     }
 
-    // Don't overwrite a user-chosen model; only auto-fill if the
-    // field is blank and the server has exactly one model.
-    if (ids.length === 1 && !input.value.trim()) {
+    if (ids.length === 1 && !input.value) {
+      // Convenience: single-model llama-swap configs usually want
+      // the only model auto-filled.
       input.value = ids[0];
     }
 
@@ -119,7 +106,7 @@ async function save(evt) {
   const model = document.getElementById("llmModel").value.trim();
   const apiKey = document.getElementById("llmApiKey").value.trim();
   const timeout = parseInt(
-    document.getElementById("llmTimeoutMs").value, 10) || DEFAULT_TIMEOUT_MS;
+    document.getElementById("llmTimeoutMs").value, 10) || 120000;
 
   if (!url) {
     _setStatus("URL is required.", false);
@@ -153,4 +140,26 @@ document.addEventListener("DOMContentLoaded", () => {
     .addEventListener("submit", save);
   document.getElementById("fetchModelsBtn")
     .addEventListener("click", fetchModels);
+  document.getElementById("testNativeBtn")
+    .addEventListener("click", testNativeHost);
 });
+
+async function testNativeHost() {
+  try {
+    const resp = await browser.runtime.sendNativeMessage(
+      "deeppeek_llm", { action: "__ping__" });
+    if (resp && resp.success && resp.pong) {
+      _setStatus(
+        "Native host OK — right-click actions run the real " +
+        "llm_scripts pipeline.", true);
+    } else {
+      _setStatus(`Native host responded unexpectedly: ${JSON.stringify(resp)}`,
+                 false);
+    }
+  } catch (err) {
+    _setStatus(
+      `Native host not installed (${err.message || err}).  Run ` +
+      "`python -m deeppeek.extension.native.install` once, then " +
+      "reload the extension.", false);
+  }
+}

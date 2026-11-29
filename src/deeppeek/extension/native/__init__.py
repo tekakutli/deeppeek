@@ -1,0 +1,1 @@
+"""Native messaging host bridge for the DSX browser extension."""

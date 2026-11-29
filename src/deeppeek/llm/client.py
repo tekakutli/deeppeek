@@ -33,10 +33,32 @@ behaves exactly as before against them — cold-start warmup intact.
 If llama-swap (or another proxy) is in front of the deeppeek
 daemon, the header passes through unchanged and the daemon still
 short-circuits.
+
+API key (2026-11-29)
+--------------------
+`__init__` accepts an optional `api_key`.  When set, every
+`probe()` and `call()` request sends `Authorization: Bearer <key>`.
+This is what the DSX browser extension's options page wires
+through the native host so remote endpoints behind auth work
+identically from the CLI and from the context menu.  Default
+(None) preserves the old behaviour: no Authorization header.
+
+Error reporting (2026-11-29)
+----------------------------
+`call()` and `probe()` now populate `self.last_error` with a
+human-readable failure cause whenever they return None/False.
+This is what lets `extension/native/host.py` surface a useful
+message to the extension toast (connection refused, timeout,
+HTTP error, SSE error frame) instead of the old catch-all
+"LLM returned None (see native host stderr)" — which was useless
+because native-host stderr is invisible to the extension user.
+`editor.py` uses the same attribute to replace its equally opaque
+"LLM returned None" stage error.
 """
 
 import hashlib
 import json
+import socket
 import sys
 import time
 import urllib.error
@@ -76,24 +98,54 @@ def _http_error_body(e: urllib.error.HTTPError) -> str:
         return ""
 
 
+def _describe_network_error(reason, url: str, timeout) -> str:
+    """Turn a urllib URLError.reason into a human-readable hint.
+
+    Covers the three cases users actually hit: server not running
+    (connection refused), DNS failure (typo'd hostname), and timeout.
+    Anything else falls through to the raw reason text.
+    """
+    if isinstance(reason, ConnectionRefusedError):
+        return (f"connection refused at {url} — is the LLM server "
+                f"(llama-swap / deeppeek daemon) running?")
+    if isinstance(reason, (socket.timeout, TimeoutError)):
+        return (f"timed out after {timeout}s waiting for {url}"
+                if timeout is not None
+                else f"timed out waiting for {url}")
+    if isinstance(reason, socket.gaierror):
+        return f"DNS lookup failed for host in {url}: {reason}"
+    return f"cannot reach {url}: {reason}"
+
+
 class LLMClient:
     def __init__(self, url: str = DEFAULT_LLM_URL,
                  model: str = DEFAULT_LLM_MODEL,
                  cache_dir: Optional[Path] = None,
                  max_calls: Optional[int] = None,
                  timeout: Optional[int] = DEFAULT_LLM_TIMEOUT,
-                 stream: bool = True):
+                 stream: bool = True,
+                 api_key: Optional[str] = None):
         self.url = url
         self.model = model
         self.cache_dir = cache_dir
         self.max_calls = max_calls
         self.timeout = timeout
         self.stream_default = stream
+        self.api_key = api_key
+        # Populated by call()/probe() with a human-readable cause when
+        # they return None/False.  Reset at the start of each call so
+        # a stale message never leaks into a fresh failure.
+        self.last_error: Optional[str] = None
         self.calls_made = 0
         self.calls_cached = 0
         self.calls_refused = 0
         if cache_dir:
             cache_dir.mkdir(parents=True, exist_ok=True)
+
+    def _auth_header(self) -> Optional[str]:
+        if not self.api_key:
+            return None
+        return f"Bearer {self.api_key}"
 
     def _cache_path(self, prompt: str) -> Optional[Path]:
         if not self.cache_dir:
@@ -112,6 +164,7 @@ class LLMClient:
         browser tab; other backends ignore the header and this
         behaves as the historical cold-start warmup POST.
         """
+        self.last_error = None
         body = {
             "model": self.model,
             "messages": [{"role": "user", "content": "hi"}],
@@ -119,13 +172,17 @@ class LLMClient:
             "temperature": 0,
             "chat_template_kwargs": {"enable_thinking": False},
         }
+        headers = {
+            "Content-Type": "application/json",
+            "X-Deeppeek-Probe": "1",
+        }
+        auth = self._auth_header()
+        if auth:
+            headers["Authorization"] = auth
         req = urllib.request.Request(
             self.url,
             data=json.dumps(body).encode(),
-            headers={
-                "Content-Type": "application/json",
-                "X-Deeppeek-Probe": "1",
-            },
+            headers=headers,
             method="POST",
         )
         try:
@@ -134,13 +191,22 @@ class LLMClient:
             return True
         except urllib.error.HTTPError as e:
             detail = _http_error_body(e)
-            print(
-                f"  [LLM] probe failed: HTTP {e.code} {e.reason}"
-                + (f"\n  {detail}" if detail else ""),
-                file=sys.stderr)
+            self.last_error = (
+                f"HTTP {e.code} {e.reason} from {self.url}"
+                + (f": {detail[:300]}" if detail else ""))
+            print(f"  [LLM] probe failed: {self.last_error}",
+                  file=sys.stderr)
+            return False
+        except urllib.error.URLError as e:
+            self.last_error = _describe_network_error(
+                getattr(e, "reason", e), self.url, probe_timeout)
+            print(f"  [LLM] probe failed: {self.last_error}",
+                  file=sys.stderr)
             return False
         except Exception as e:
-            print(f"  [LLM] probe failed: {e}", file=sys.stderr)
+            self.last_error = f"{type(e).__name__}: {e}"
+            print(f"  [LLM] probe failed: {self.last_error}",
+                  file=sys.stderr)
             return False
 
     def _stream_call(self, req, tag: str):
@@ -252,6 +318,9 @@ class LLMClient:
                 file=sys.stderr,
             )
         if saw_error and not content:
+            etype = saw_error.get("type", "error")
+            emsg = saw_error.get("message", str(saw_error))
+            self.last_error = f"LLM server returned {etype}: {emsg}"
             return None, dt
         return content, dt
 
@@ -262,6 +331,9 @@ class LLMClient:
              deeppeek_hints: Optional[dict] = None) -> Optional[str]:
         if stream is None:
             stream = self.stream_default
+        # Clear the previous failure cause so a fresh failure never
+        # inherits an old message.
+        self.last_error = None
 
         cp = self._cache_path(prompt)
         if cp and cp.exists():
@@ -274,8 +346,9 @@ class LLMClient:
 
         if self.max_calls is not None and self.calls_made >= self.max_calls:
             self.calls_refused += 1
-            print(f"  [LLM:{tag or '?'}] refused: max_calls={self.max_calls} "
-                  f"reached", file=sys.stderr)
+            self.last_error = f"max_calls={self.max_calls} reached"
+            print(f"  [LLM:{tag or '?'}] refused: {self.last_error}",
+                  file=sys.stderr)
             return None
 
         stream_note = ", streaming" if stream else ""
@@ -294,10 +367,16 @@ class LLMClient:
             body["deeppeek"] = deeppeek_hints
         if stream:
             body["stream"] = True
+
+        headers = {"Content-Type": "application/json"}
+        auth = self._auth_header()
+        if auth:
+            headers["Authorization"] = auth
+
         req = urllib.request.Request(
             self.url,
             data=json.dumps(body).encode(),
-            headers={"Content-Type": "application/json"},
+            headers=headers,
             method="POST",
         )
         try:
@@ -305,6 +384,7 @@ class LLMClient:
             if stream:
                 content, dt = self._stream_call(req, tag)
                 if content is None:
+                    # _stream_call already set self.last_error.
                     return None
             else:
                 with urllib.request.urlopen(
@@ -319,12 +399,27 @@ class LLMClient:
                 cp.write_text(json.dumps({"content": content}))
             return content
         except urllib.error.HTTPError as e:
+            # HTTP 4xx / 5xx from the server.  HTTPError must be caught
+            # before URLError because it is a subclass of it.
             detail = _http_error_body(e)
-            print(
-                f"  [LLM:{tag or '?'}] call failed: HTTP {e.code} {e.reason}"
-                + (f"\n  {detail}" if detail else ""),
-                file=sys.stderr)
+            self.last_error = (
+                f"HTTP {e.code} {e.reason} from {self.url}"
+                + (f": {detail[:300]}" if detail else ""))
+            print(f"  [LLM:{tag or '?'}] call failed: {self.last_error}",
+                  file=sys.stderr)
+            return None
+        except urllib.error.URLError as e:
+            # Connection refused, DNS failure, and timeouts that
+            # urlopen wraps during connect land here.
+            self.last_error = _describe_network_error(
+                getattr(e, "reason", e), self.url, self.timeout)
+            print(f"  [LLM:{tag or '?'}] call failed: {self.last_error}",
+                  file=sys.stderr)
             return None
         except Exception as e:
-            print(f"  [LLM:{tag or '?'}] call failed: {e}", file=sys.stderr)
+            # Mid-stream failures (socket.timeout on readline,
+            # ConnectionResetError, …) and anything unexpected.
+            self.last_error = f"{type(e).__name__}: {e}"
+            print(f"  [LLM:{tag or '?'}] call failed: {self.last_error}",
+                  file=sys.stderr)
             return None

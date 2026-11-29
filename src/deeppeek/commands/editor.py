@@ -228,7 +228,8 @@ def _run_stage(input_value, args, script_mod, script_name,
             )
             if response is None:
                 raise RuntimeError(
-                    "LLM returned None (see LLM log above)")
+                    client.last_error
+                    or "LLM returned no reply (see LLM log above)")
         else:
             response = ""
     except Exception as e:

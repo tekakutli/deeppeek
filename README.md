@@ -106,6 +106,39 @@ it manually. It's a five-second, per-session operation:
 Temporary installs do not survive a browser restart — repeat after
 each Zen restart.
 
+## Right-click menu (native messaging host)
+
+The **DeepSeek → …** items in the right-click menu (on any text
+selection) run the real `llm_scripts/<name>.py` pipeline — same
+prompt, same `on_response` side effects, same chaining — via
+Firefox's native-messaging protocol.  This needs a small manifest
+at `~/.mozilla/native-messaging-hosts/deeppeek_llm.json` pointing
+at a wrapper around the interpreter that owns `deeppeek`.
+
+You don't create it manually.  Every `deeppeek` invocation calls
+`ensure_installed()` (`src/deeppeek/extension/native/install.py`),
+which writes the manifest and wrapper on first use and is a no-op
+afterwards.  So the sequence is:
+
+1. Run any `deeppeek` command once (`deeppeek --help` is enough).
+2. Reload the extension in `about:debugging`.  Firefox caches the
+   native-host lookup at extension load time, so a reload is
+   required after the manifest first appears.
+3. Right-click any selection → **DeepSeek → …**.
+
+To check or remove the manifest (debugging only):
+
+    "$(head -1 "$(command -v deeppeek)" | sed 's/^#!//; s/ .*//')" \
+      -m deeppeek.extension.native.install --check
+    "$(head -1 "$(command -v deeppeek)" | sed 's/^#!//; s/ .*//')" \
+      -m deeppeek.extension.native.install --uninstall
+
+The `$(head -1 …)` dance matters: `python` on most systems is not
+the pipx venv that carries `deeppeek`, so `python -m
+deeppeek.extension.native.install` fails with `No module named
+'deeppeek'`.  The shebang on the `deeppeek` shim names the venv's
+interpreter, which is the one that can see the package.
+
 ## Use
 
 Two examples covering the two directions.
