@@ -1,21 +1,22 @@
-"""`deeppeek prompt split_send` — split a dump and send parts sequentially.
+"""`deeppeek prompt split_send_diff` — split a diff and send its parts
+sequentially.
 
 PURPOSE
 =======
-Load a large markdown dump into DeepSeek's conversation context
-across multiple turns.  Each part is attached as a file chip,
-followed by a short acknowledgment prompt.  The model's reply is
-expected to be brief so the assistant side doesn't burn context.
+Load a large unified diff into DeepSeek's context across multiple
+turns.  Each part is attached as a file chip, followed by a short
+acknowledgment prompt.  The model's reply is expected to be brief so
+the assistant side doesn't burn context.
 
 PIPELINE
 ========
 
     bind-tab          pin the pipeline to one specific chat tab
     bind-composer     pin the pipeline to one specific composer element
-    split             `dumps_split.py <file> -o <ws>`
-                      (fit-parts mode: iteratively increases part count
-                      until every part is < DEFAULT_MAX_PART_BYTES,
-                      defined in dumps_split.py's CONFIGURATION section)
+    split             `diff_split.py <file> -o <ws>`
+                      (hierarchical: file → hunk → change-block →
+                      line; a hunk is never split mid-change-block
+                      unless it alone exceeds the limit)
     for each part:
       clear           idempotent reset before each part
       wait_ready      poll probe-composer until composer ready
@@ -26,32 +27,28 @@ PIPELINE
       (skip ready)    if reply.is_generating == False, skip the probe
       checkpoint      progress.json updated
 
-SPLIT MODE (2026-11-15, sixth iteration)
-========================================
-Previously, `split_send.py` forced `-n 9` unless the user passed
-`-n` or `--target-lines`.  Now it defers to `dumps_split.py`'s
-fit-parts default: the split tool computes how many parts are
-needed so every chunk is under `DEFAULT_MAX_PART_BYTES` (125 KiB),
-checks the largest chunk, and increments parts count until the
-whole set fits.
+SPLIT MODE
+==========
+`diff_split.py` is invoked without a mode flag by default, which uses
+its fit mode: greedy packing from the top of the diff, splitting at
+the least-disruptive boundary available, with a hard byte limit of
+125 KiB per part.  See diff_split.py's docstring for the full
+decision tree (file → hunk → change-block → line → char).
 
 To override:
-  · `-n N`             — explicit part count (old behavior)
-  · `--target-lines L` — target lines per part
+  · `-n N`              — target N parts (effective limit ≈ total/N,
+                          capped at the hard limit)
   · `--max-part-bytes N`— fit mode with a custom byte limit
-                          (single source of truth: edit
-                          DEFAULT_MAX_PART_BYTES in dumps_split.py)
 
-MANUAL RESUME FROM A WORKSPACE (2026-11-16)
-===========================================
-When `split_send` fails partway through a run, the workspace (under
-/tmp, or wherever --workspace pointed) retains the split parts and
-progress.json.  To finish the run without re-splitting and without
-re-sending the parts that already went through, `cd` into the
-workspace and run:
+MANUAL RESUME FROM A WORKSPACE
+==============================
+When `split_send_diff` fails partway through a run, the workspace
+(under /tmp, or wherever --workspace pointed) retains the split parts
+and progress.json.  To finish without re-splitting and without
+re-sending the parts that already went through:
 
     cd /tmp/deeppeek_split_send_xxxxxxxx
-    deeppeek prompt split_send --resume_index_at 4
+    deeppeek prompt split_send_diff --resume_index_at 4
 
 That means "start at part 4, then 5, 6, …, N".  Parts 1..N-1 are
 skipped unconditionally — the explicit N is authoritative and
@@ -60,85 +57,50 @@ part hung mid-run and you need to pick up exactly there.
 
 Without the N (plain `--resume_index_at`), the completed list in
 progress.json is honoured instead — only parts NOT already marked
-completed are sent.  This matches the pre-2026-11-16 behaviour and
-is the right choice when a run was cleanly stopped between parts.
+completed are sent.
 
 In both resume modes, the positional FILE argument may be omitted
 when the cwd looks like a split_send workspace (co-presence of
 progress.json and at least one `<stem>_part<i>of<N>.md` file).
-The split step is skipped entirely; the workspace's existing parts
-are used.  If --workspace DIR is given, that directory is used
-instead of cwd.
 
-A "workspace" is recognised by the co-presence of:
-  · `progress.json` — written by this command
-  · at least one file matching `<anything>_part<i>of<N>.md`
+ACKNOWLEDGMENT PHRASE
+=====================
+The default template is `"this is part {i}/{n}, {ack}"`, with `{ack}`
+picked uniformly at random per part from `_ACK_VARIANTS`.
 
-That pair cannot occur accidentally, so the detection is
-unambiguous and side-effect-free.
+HOLD-LAST FLAG
+==============
+`--hold-last` runs the pipeline unchanged except for the final part:
+it still clears the composer, attaches the file chip, and types the
+prompt, but stops there — no Enter, no reply-wait.  The last part
+sits in the composer ready to be sent manually.
 
-ACKNOWLEDGMENT PHRASE (2026-11-16)
-==================================
-Previously the per-part composer text always ended with the same
-suffix (`this is part i/n, just say roger`), which after a few
-parts felt mechanical.  The default template is now
-`"this is part {i}/{n}, {ack}"`, with `{ack}` picked uniformly at
-random per part from `_ACK_VARIANTS` — four short "Roger"
-phrasings.  The per-part choice is independent; nothing forces the
-same phrasing to appear twice.
-
-Custom `--text-template` strings that don't reference `{ack}` are
-unaffected — the extra placeholder is simply ignored by
-`str.format`.  Templates that do reference `{ack}` get the
-randomised value; the rest of `{i}` / `{n}` / `{name}` behave as
-before.
-
-HOLD-LAST FLAG (2026-11-17)
-===========================
-`--hold-last` runs the pipeline unchanged except for the final
-part: it still clears the composer, attaches the file chip, and
-types the prompt, but it stops there — no Enter, no reply-wait.
-The last part sits in the composer ready to be sent manually
-(e.g. after appending extra context or editing the prompt).
-
-The run still counts as successful (exit 0), and the last part
-is recorded in progress.json's `completed` list so that a plain
+The run still counts as successful (exit 0), and the last part is
+recorded in progress.json's `completed` list so a plain
 `--resume_index_at` resume won't re-prepare it.  Use an explicit
-`--resume_index_at N` to force re-preparation of part N.
-
-If the last part is also in the resume skip_set (e.g. it was
-already completed in a prior run), the flag is a no-op for it —
-it is skipped, not held.
+`--resume_index_at N` to force re-preparation.
 
 USAGE
 =====
 
-    deeppeek prompt split_send /path/to/dump.md
+    deeppeek prompt split_send_diff /path/to/diff.txt
        → splits to fit under 125 KiB per part (default)
 
-    deeppeek prompt split_send dump.md -n 9
-       → explicit 9 parts
+    deeppeek prompt split_send_diff diff.txt -n 9
+       → target 9 parts
 
-    deeppeek prompt split_send dump.md --max-part-bytes 200000
+    deeppeek prompt split_send_diff diff.txt --max-part-bytes 200000
        → fit to 200 KB
 
-    deeppeek prompt split_send dump.md --target-lines 3000
+    deeppeek prompt split_send_diff diff.txt --dry-run
+    deeppeek prompt split_send_diff diff.txt --tab-id 42
 
-    deeppeek prompt split_send dump.md --dry-run
-    deeppeek prompt split_send dump.md --tab-id 42
-    deeppeek prompt split_send dump.md --resume_index_at
-       → split then resume from completed-list
-
-    deeppeek prompt split_send dump.md --hold-last
+    deeppeek prompt split_send_diff diff.txt --hold-last
        → same as default, but the final part is attached + typed
          and left in the composer (no Enter).  Run exits 0.
 
     cd /tmp/deeppeek_split_send_xxxxxxxx
-    deeppeek prompt split_send --resume_index_at 4
-       → use cwd's parts, skip 1..3, send 4..N
-
-    deeppeek prompt split_send --workspace /tmp/ws --resume_index_at 4
-       → use /tmp/ws's parts, skip 1..3, send 4..N
+    deeppeek prompt split_send_diff --resume_index_at 4
 
 Exit codes:
     0  all parts processed successfully (--hold-last counts as success)
@@ -171,13 +133,8 @@ from ..commands._composer import (
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[3]
-_SPLIT_SCRIPT = _PROJECT_ROOT / "scripts" / "dumps" / "dumps_split.py"
+_SPLIT_SCRIPT = _PROJECT_ROOT / "scripts" / "diffs" / "diff_split.py"
 
-# Randomised per-part acknowledgment phrases.  The default template
-# pulls one of these via `{ack}`; templates that don't reference
-# `{ack}` never see them.  Kept as a module-level list so extending
-# the variety is a one-line edit — nothing else references them by
-# index.
 _ACK_VARIANTS = [
     "Just say “Roger”",
     "Just confirm with “Roger”",
@@ -188,23 +145,10 @@ _ACK_VARIANTS = [
 DEFAULT_PROMPT_TEMPLATE = "this is part {i}/{n}, {ack}"
 PROGRESS_FILE_NAME = "progress.json"
 
-# Legacy fallback — used only by `--no-fit` in dumps_split.py, kept
-# here so `--no-fit` behaves identically to the pre-6th-iteration
-# default.
-DEFAULT_PARTS = 9
-
 _RETRY_DELAYS = [10.0, 30.0, 60.0, 120.0]
 
 
 def _pick_ack() -> str:
-    """Uniformly pick one acknowledgment phrase for a single part.
-
-    Called once per part inside the composer-text build loop, so
-    adjacent parts can coincidentally share a phrase — the contract
-    is "random per part", not "guaranteed distinct".  If the user's
-    template doesn't reference `{ack}`, calling this is harmless
-    (the value is dropped by `str.format`).
-    """
     return random.choice(_ACK_VARIANTS)
 
 
@@ -271,19 +215,10 @@ def _part_number(path: Path) -> Optional[int]:
 
 
 # ---------------------------------------------------------------------------
-# Workspace detection (2026-11-16)
+# Workspace detection
 # ---------------------------------------------------------------------------
 
 def _detect_workspace_from_cwd() -> Optional[Path]:
-    """Return cwd if it looks like a split_send workspace, else None.
-
-    A workspace is a directory containing BOTH of:
-      · progress.json (written by this command)
-      · at least one file matching <stem>_part<i>of<N>.md
-
-    Both checks are cheap and side-effect-free.  Any directory that
-    isn't a workspace falls through to the "fresh tempdir" path.
-    """
     cwd = Path.cwd()
     if not (cwd / PROGRESS_FILE_NAME).is_file():
         return None
@@ -294,14 +229,6 @@ def _detect_workspace_from_cwd() -> Optional[Path]:
 
 
 def _get_parts_from_workspace(ws: Path) -> list[Path]:
-    """Return the sorted list of numbered part files in `ws`.
-
-    Non-fatal about gaps: if parts are numbered [1, 2, 4] (a missing
-    part 3), we return them in that order and log a warning.  The
-    caller decides whether the gap is acceptable for its mode
-    (--resume_index_at N validates that N is present; plain resume
-    does not require contiguous numbering).
-    """
     numbered: list[tuple[int, Path]] = []
     for p in ws.iterdir():
         if not p.is_file():
@@ -331,16 +258,6 @@ def _get_parts_from_workspace(ws: Path) -> list[Path]:
 
 def _load_progress(ws: Path,
                    input_sha: Optional[str] = None) -> Optional[dict]:
-    """Load progress.json from `ws`.
-
-    When `input_sha` is None (used when resuming from inside a
-    split_send workspace, where the original input file may not be
-    available), the sha stored in progress.json is trusted as-is —
-    no validation is attempted.  When `input_sha` is a real digest,
-    it must match the stored value or the function returns None
-    (with an explanatory message), which is the pre-existing
-    behaviour.
-    """
     p = ws / PROGRESS_FILE_NAME
     if not p.is_file():
         return None
@@ -370,22 +287,18 @@ def _save_progress(ws: Path, data: dict) -> None:
 # Startup stages
 # ---------------------------------------------------------------------------
 
-def _stage_bind_tab(
-    server,
-    timeout: float,
-    explicit_tab_id: Optional[int],
-) -> tuple[int, Optional[int]]:
+def _stage_bind_tab(server, timeout: float,
+                    explicit_tab_id: Optional[int]
+                    ) -> tuple[int, Optional[int]]:
     payload = {}
     if explicit_tab_id is not None:
         payload["tab_id"] = explicit_tab_id
-
     rc, result = broadcast_and_wait(
         server, "bind-tab", payload,
         timeout=timeout, ack_name="bind-tab",
     )
     if rc != 0:
-        reason = (result.get("reason")
-                  or result.get("error")
+        reason = (result.get("reason") or result.get("error")
                   or "(no reason)")
         print(f"error: bind-tab failed: {reason}", file=sys.stderr)
         candidates = result.get("candidates")
@@ -396,10 +309,8 @@ def _stage_bind_tab(
                 print(f"    tab {c['tab_id']}{active}: "
                       f"{c.get('title')!r}  {c.get('url')}",
                       file=sys.stderr)
-            print("  pass --tab-id <N> to pick one",
-                  file=sys.stderr)
+            print("  pass --tab-id <N> to pick one", file=sys.stderr)
         return 1, None
-
     tab_id = result.get("tab_id")
     pinned_by = result.get("pinned_by") or "?"
     url = result.get("url") or "?"
@@ -415,8 +326,7 @@ def _stage_bind_composer(server, tab_id: int, timeout: float) -> int:
         timeout=timeout, ack_name="bind-composer",
     )
     if rc != 0:
-        reason = (result.get("reason")
-                  or result.get("error")
+        reason = (result.get("reason") or result.get("error")
                   or "(no reason)")
         print(f"error: bind-composer failed: {reason}", file=sys.stderr)
         tried = result.get("tried_selectors")
@@ -425,7 +335,6 @@ def _stage_bind_composer(server, tab_id: int, timeout: float) -> int:
             for sel in tried:
                 print(f"    {sel}", file=sys.stderr)
         return 1
-
     selector = result.get("selector") or "?"
     source = result.get("source") or "?"
     print(f"[bind-composer] strict match: {selector} "
@@ -438,45 +347,43 @@ def _stage_bind_composer(server, tab_id: int, timeout: float) -> int:
 # ---------------------------------------------------------------------------
 
 def _stage_split(
-    dump_path: Path,
+    diff_path: Path,
     ws: Path,
     n_parts: Optional[int],
-    target_lines: Optional[int],
     max_part_bytes: Optional[int],
     timeout: float,
 ) -> list[Path]:
-    """Invoke `dumps_split.py` and return the part paths.
+    """Invoke `diff_split.py` and return the part paths.
 
-    Mode resolution (deferred to dumps_split.py):
-      · If `n_parts` is not None → pass `-n N` (explicit count).
-      · Else if `target_lines` is not None → pass `--target-lines L`.
+    Mode resolution (deferred to diff_split.py):
+      · If `n_parts` is not None → pass `-n N` (target count).
       · Else if `max_part_bytes` is not None → pass `--max-part-bytes N`.
-      · Else → pass nothing; dumps_split.py uses fit mode with its
-        default DEFAULT_MAX_PART_BYTES.
+      · Else → pass nothing; fit mode with DEFAULT_MAX_PART_BYTES.
+
+    diff_split.py preserves semantic units by construction; see its
+    docstring for the file → hunk → change-block → line → char
+    decision tree.
     """
     if not _SPLIT_SCRIPT.is_file():
         raise SystemExit(
-            f"error: dumps_split.py not found at {_SPLIT_SCRIPT}\n"
+            f"error: diff_split.py not found at {_SPLIT_SCRIPT}\n"
             f"  this prompt needs a source checkout; reinstall with "
             f"`pipx install --editable /path/to/deeppeek --force`"
         )
-    if not dump_path.is_file():
-        raise SystemExit(f"error: not a file: {dump_path}")
+    if not diff_path.is_file():
+        raise SystemExit(f"error: not a file: {diff_path}")
 
-    cmd = [sys.executable, str(_SPLIT_SCRIPT), str(dump_path)]
+    cmd = [sys.executable, str(_SPLIT_SCRIPT), str(diff_path)]
     if n_parts is not None:
         cmd.extend(["-n", str(n_parts)])
-    elif target_lines is not None:
-        cmd.extend(["--target-lines", str(target_lines)])
     elif max_part_bytes is not None:
         cmd.extend(["--max-part-bytes", str(max_part_bytes)])
-    # else: no mode flag → dumps_split.py uses fit mode by default
     cmd.extend(["-o", str(ws)])
 
-    print(f"[split] dumps_split {dump_path.name}", file=sys.stderr)
+    print(f"[split] diff_split {diff_path.name}", file=sys.stderr)
     rc, _, _ = _run_cmd(cmd, timeout=timeout, allow_failure=False)
     if rc != 0:
-        raise SystemExit(f"error: dumps_split exited {rc}")
+        raise SystemExit(f"error: diff_split exited {rc}")
 
     numbered: list[tuple[int, Path]] = []
     for p in ws.iterdir():
@@ -488,7 +395,7 @@ def _stage_split(
         numbered.append((n, p))
     if not numbered:
         raise SystemExit(
-            f"error: no parts found in {ws} after dumps_split")
+            f"error: no parts found in {ws} after diff_split")
     numbered.sort()
     return [p for _, p in numbered]
 
@@ -508,11 +415,9 @@ def _probe_composer(server, tab_id: int,
     return result
 
 
-def _wait_for_composer_ready(
-    server, tab_id: int, *,
-    ready_timeout: float,
-    poll_interval: float,
-) -> bool:
+def _wait_for_composer_ready(server, tab_id: int, *,
+                             ready_timeout: float,
+                             poll_interval: float) -> bool:
     deadline = time.monotonic() + ready_timeout
     attempts = 0
     while time.monotonic() < deadline:
@@ -541,17 +446,12 @@ def _wait_for_composer_ready(
 
 
 # ---------------------------------------------------------------------------
-# Reply-detection (fast path)
+# Reply detection (fast path)
 # ---------------------------------------------------------------------------
 
-def _wait_for_reply(
-    server,
-    tab_id: int,
-    baseline_msg_count: int,
-    *,
-    reply_timeout: float,
-    min_reply_chars: int,
-) -> tuple[int, dict]:
+def _wait_for_reply(server, tab_id: int, baseline_msg_count: int, *,
+                    reply_timeout: float,
+                    min_reply_chars: int) -> tuple[int, dict]:
     return broadcast_and_wait(
         server, "wait-for-reply",
         {
@@ -598,7 +498,6 @@ def _send_one_part(
         file=sys.stderr,
     )
 
-    # ---- clear ----
     rc, result = broadcast_and_wait(
         server, "clear",
         {"tab_id": tab_id, "opts": {"strict_composer": True}},
@@ -612,7 +511,6 @@ def _send_one_part(
         }
     print(f"  [ok]   clear", file=sys.stderr)
 
-    # ---- attach (wait_upload) + type in parallel ----
     data = part_path.read_bytes()
     b64 = base64.b64encode(data).decode("ascii")
     specs = [
@@ -677,13 +575,6 @@ def _send_one_part(
         else:
             print(f"  [ok]   {tag}", file=sys.stderr)
 
-    # ---- hold (optional): attach + type succeeded, skip enter+wait ----
-    #
-    # `--hold-last` uses this path so the final part sits in the
-    # composer without being submitted — the user can append extra
-    # context, tweak the prompt, or review before pressing Enter.
-    # Return success=True (the run counts as successful) but
-    # stage="held" so the caller can distinguish held from sent.
     if hold:
         print(
             f"  [hold] last part ({idx}/{total}) prepared in "
@@ -700,7 +591,6 @@ def _send_one_part(
             },
         }
 
-    # ---- enter ----
     rc, result = broadcast_and_wait(
         server, "enter",
         {
@@ -740,7 +630,6 @@ def _send_one_part(
             "reason": None, "details": {"no_wait": True},
         }
 
-    # ---- wait for reply ----
     if not use_watch:
         print(f"  [reply] waiting for assistant reply "
               f"(baseline={baseline_msg_count})...", file=sys.stderr)
@@ -780,7 +669,6 @@ def _send_one_part(
             },
         }
 
-    # ---- slow path: full watch ----
     print(f"  [watch] waiting for model to finish (--use-watch)...",
           file=sys.stderr)
     batch_id = uuid.uuid4().hex[:12]
@@ -802,8 +690,7 @@ def _send_one_part(
         if remaining <= 0:
             break
         try:
-            msg = server.wait_for_result(
-                timeout=min(1.0, remaining))
+            msg = server.wait_for_result(timeout=min(1.0, remaining))
         except queue.Empty:
             continue
         if msg.get("batch_id") != batch_id:
@@ -824,10 +711,7 @@ def _send_one_part(
                     "reason": None,
                     "details": {"watch_reason": reason},
                 }
-            print(
-                f"  [fail] watch: reason={reason!r}",
-                file=sys.stderr,
-            )
+            print(f"  [fail] watch: reason={reason!r}", file=sys.stderr)
             return {
                 "success": False, "stage": "watch",
                 "reason": f"watch-done reason={reason!r}",
@@ -914,44 +798,20 @@ def _send_part_with_retry(
 
 
 def _needs_between_parts_wait(result: dict) -> bool:
-    """True if we should probe before the next part.
-
-    False when the reply-wait reported `is_generating == False` —
-    the next attach's internal `waitComposerReady` is the gate.
-    """
     details = result.get("details") or {}
     reply_wait = details.get("reply_wait") or {}
     return reply_wait.get("is_generating") is not False
 
 
 # ---------------------------------------------------------------------------
-# Workspace + parts resolution (2026-11-16)
+# Workspace + parts resolution
 # ---------------------------------------------------------------------------
 
 def _resolve_workspace_and_parts(
     args: argparse.Namespace,
 ) -> tuple[Optional[Path], bool, Optional[Path], list[Path]]:
-    """Determine (ws, need_split, dump_path, parts) up front.
-
-    Four cases:
-
-      1. --workspace DIR + FILE  → split FILE into DIR  (need_split=True)
-      2. --workspace DIR alone   → use DIR's parts      (need_split=False)
-      3. no --workspace, cwd is a split_send workspace
-                                 → use cwd's parts      (need_split=False)
-      4. no --workspace, cwd is not a workspace
-                                 → FILE required; split into fresh tempdir
-                                                       (need_split=True)
-
-    `dump_path` is None when we don't need to split (workspace mode),
-    and required otherwise.  `parts` is empty when need_split=True
-    (the caller runs _stage_split); non-empty otherwise.
-
-    Returns (ws, need_split, dump_path, parts).  ws is None on error.
-    """
     explicit_workspace = args.workspace is not None
 
-    # ---- Case 1: explicit workspace + FILE → split into it ----
     if explicit_workspace and args.file is not None:
         ws = args.workspace.resolve()
         ws.mkdir(parents=True, exist_ok=True)
@@ -959,7 +819,6 @@ def _resolve_workspace_and_parts(
               file=sys.stderr)
         return ws, True, args.file.resolve(), []
 
-    # ---- Case 2: explicit workspace, no FILE → use it ----
     if explicit_workspace and args.file is None:
         ws = args.workspace.resolve()
         if not ws.is_dir():
@@ -975,7 +834,6 @@ def _resolve_workspace_and_parts(
               file=sys.stderr)
         return ws, False, None, _get_parts_from_workspace(ws)
 
-    # ---- Case 3 & 4: no --workspace ----
     detected = _detect_workspace_from_cwd()
     if detected is not None:
         ws = detected
@@ -989,7 +847,6 @@ def _resolve_workspace_and_parts(
             )
         return ws, False, None, _get_parts_from_workspace(ws)
 
-    # ---- Case 4: not a workspace, FILE required ----
     if args.file is None:
         print(
             "error: FILE is required when not run from inside a "
@@ -1011,23 +868,18 @@ def _resolve_workspace_and_parts(
 # ---------------------------------------------------------------------------
 
 def run(args: argparse.Namespace) -> int:
-    # ---- argument validation ----
     explicit_modes = sum(
-        1 for v in (args.parts, args.target_lines, args.max_part_bytes)
-        if v is not None
+        1 for v in (args.parts, args.max_part_bytes) if v is not None
     )
     if explicit_modes > 1:
         print(
-            "error: -n/--parts, --target-lines, and --max-part-bytes "
-            "are mutually exclusive",
+            "error: -n/--parts and --max-part-bytes are mutually "
+            "exclusive",
             file=sys.stderr,
         )
         return 3
     if args.parts is not None and args.parts < 1:
         print("error: --parts must be >= 1", file=sys.stderr)
-        return 3
-    if args.target_lines is not None and args.target_lines < 1:
-        print("error: --target-lines must be >= 1", file=sys.stderr)
         return 3
     if args.max_part_bytes is not None and args.max_part_bytes < 1:
         print("error: --max-part-bytes must be >= 1", file=sys.stderr)
@@ -1060,9 +912,7 @@ def run(args: argparse.Namespace) -> int:
         return 3
 
     min_attach_timeout = max(args.upload_timeout + 20.0, 20.0)
-    effective_attach_timeout = max(
-        args.attach_timeout, min_attach_timeout,
-    )
+    effective_attach_timeout = max(args.attach_timeout, min_attach_timeout)
     if effective_attach_timeout > args.attach_timeout:
         print(
             f"[config] bumping attach_timeout from "
@@ -1071,21 +921,19 @@ def run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    # ---- workspace + parts resolution ----
-    ws, need_split, dump_path, parts = _resolve_workspace_and_parts(args)
+    ws, need_split, diff_path, parts = _resolve_workspace_and_parts(args)
     if ws is None:
         return 3
     print(f"  (kept after run for inspection; rm -rf {ws} when done)",
           file=sys.stderr)
 
-    # ---- input_sha + prior_progress ----
     prior_progress: Optional[dict] = None
     if need_split:
-        assert dump_path is not None
-        if not dump_path.is_file():
-            print(f"error: not a file: {dump_path}", file=sys.stderr)
+        assert diff_path is not None
+        if not diff_path.is_file():
+            print(f"error: not a file: {diff_path}", file=sys.stderr)
             return 1
-        input_sha = _sha256_of(dump_path)
+        input_sha = _sha256_of(diff_path)
         if args.resume_index_at is not None:
             prior_progress = _load_progress(ws, input_sha)
             if prior_progress is not None:
@@ -1096,8 +944,6 @@ def run(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
     else:
-        # Workspace mode: load progress.json directly (no input file
-        # available, so don't validate the sha).
         progress_path = ws / PROGRESS_FILE_NAME
         if not progress_path.is_file():
             print(
@@ -1108,9 +954,8 @@ def run(args: argparse.Namespace) -> int:
             existing = json.loads(
                 progress_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as e:
-            print(
-                f"error: cannot read {progress_path}: {e}",
-                file=sys.stderr)
+            print(f"error: cannot read {progress_path}: {e}",
+                  file=sys.stderr)
             return 1
         input_sha = existing.get("input_sha256", "")
         if not input_sha:
@@ -1126,13 +971,9 @@ def run(args: argparse.Namespace) -> int:
             f"({len(prior_completed)} part(s) already completed: "
             f"{prior_completed})",
             file=sys.stderr)
-
-        # Ignore split-mode flags that were passed but can't apply.
         ignored = []
         if args.parts is not None:
             ignored.append(f"--parts {args.parts}")
-        if args.target_lines is not None:
-            ignored.append(f"--target-lines {args.target_lines}")
         if args.max_part_bytes is not None:
             ignored.append(f"--max-part-bytes {args.max_part_bytes}")
         if ignored:
@@ -1141,13 +982,11 @@ def run(args: argparse.Namespace) -> int:
                 f"parts already present in the workspace",
                 file=sys.stderr)
 
-    # ---- split or use existing parts ----
     if need_split:
         try:
             parts = _stage_split(
-                dump_path, ws,
+                diff_path, ws,
                 n_parts=args.parts,
-                target_lines=args.target_lines,
                 max_part_bytes=args.max_part_bytes,
                 timeout=args.split_timeout,
             )
@@ -1168,7 +1007,6 @@ def run(args: argparse.Namespace) -> int:
         print(f"  {p.name}  ({p.stat().st_size:,} bytes)",
               file=sys.stderr)
 
-    # ---- resolve skip_set from --resume_index_at mode ----
     completed: set[int] = set()
     if prior_progress is not None:
         for n in (prior_progress.get("completed") or []):
@@ -1179,9 +1017,8 @@ def run(args: argparse.Namespace) -> int:
 
     skip_set: set[int] = set()
     if args.resume_index_at is None:
-        pass  # send every part
+        pass
     elif args.resume_index_at <= 0:
-        # Boolean resume: skip the completed list from progress.json.
         skip_set = set(completed)
         print(
             f"[resume] skipping {len(skip_set)} already-completed "
@@ -1189,7 +1026,6 @@ def run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
     else:
-        # Manual resume from part N.
         start = args.resume_index_at
         actual_nums = [_part_number(p) for p in parts]
         if start < 1 or start > total:
@@ -1204,10 +1040,6 @@ def run(args: argparse.Namespace) -> int:
                 f"{sorted(actual_nums)})",
                 file=sys.stderr)
             return 3
-        # Skip everything before N — the explicit N is authoritative.
-        # The completed list is deliberately NOT consulted: if you ask
-        # to start at 4, parts 1..3 are skipped and parts 4..N are
-        # attempted regardless of what progress.json recorded.
         skip_set = set(range(1, start))
         print(
             f"[resume] manual resume: starting at part {start}/{total} "
@@ -1215,13 +1047,6 @@ def run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
 
-    # ---- build composer texts ----
-    #
-    # `{ack}` is randomised per part via `_pick_ack()`.  Templates
-    # supplied via `--text-template` that don't reference `{ack}`
-    # are unaffected — the extra kwarg is silently ignored by
-    # `str.format`.  This is what keeps the default template
-    # non-repetitive across a run of many parts.
     texts: list[str] = []
     for i, p in enumerate(parts, 1):
         try:
@@ -1250,8 +1075,7 @@ def run(args: argparse.Namespace) -> int:
         send_count = total - len(skip_set)
         held_note = (
             "  (last part will be held, not sent)"
-            if (args.hold_last and total not in skip_set)
-            else ""
+            if (args.hold_last and total not in skip_set) else ""
         )
         print(
             f"\n[dry-run] {send_count} of {total} part(s) would be "
@@ -1260,9 +1084,6 @@ def run(args: argparse.Namespace) -> int:
         )
         return 0
 
-    # ---- progress dict ----
-    # Start from prior (if any) so we never lose history; otherwise
-    # build a fresh one.
     if prior_progress is not None:
         progress = {
             "input_sha256": input_sha,
@@ -1278,7 +1099,7 @@ def run(args: argparse.Namespace) -> int:
     else:
         progress = {
             "input_sha256": input_sha,
-            "input_path": (str(dump_path) if dump_path is not None
+            "input_path": (str(diff_path) if diff_path is not None
                            else ""),
             "total": total,
             "completed": sorted(completed),
@@ -1485,18 +1306,20 @@ def run(args: argparse.Namespace) -> int:
 
 def register(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
-        "split_send",
-        help="Split a dump file into parts and send each part "
-             "sequentially to DeepSeek with a short ack prompt.  "
-             "By default uses fit-parts mode (each part under "
-             "125 KiB); override with -n, --target-lines, or "
-             "--max-part-bytes.  When run from inside an existing "
-             "split_send workspace, FILE may be omitted and the "
-             "workspace's parts are used directly.",
+        "split_send_diff",
+        help="Split a unified diff into parts under a hard byte limit "
+             "(default 125 KiB) and send each part sequentially with "
+             "a short ack prompt.  Splitting preserves semantic units: "
+             "file boundaries first, then hunk boundaries, then "
+             "change-block boundaries, then line boundaries.  A single "
+             "line is never split, even if it exceeds the limit.  When "
+             "run from inside an existing split_send workspace, FILE "
+             "may be omitted and the workspace's parts are used "
+             "directly.",
     )
     p.add_argument(
         "file", type=Path, nargs="?", default=None, metavar="FILE",
-        help="dump file to split and send.  Optional when run from "
+        help="diff file to split and send.  Optional when run from "
              "inside a split_send workspace (or with --workspace "
              "pointing at one) — in that case the workspace's "
              "existing parts are used and the split step is skipped.",
@@ -1505,18 +1328,16 @@ def register(sub: argparse._SubParsersAction) -> None:
     mode_group = p.add_mutually_exclusive_group()
     mode_group.add_argument(
         "-n", "--parts", type=int, default=None, metavar="N",
-        help="explicit number of parts (overrides fit mode).",
-    )
-    mode_group.add_argument(
-        "--target-lines", type=int, default=None, metavar="L",
-        help="target L lines per part (overrides fit mode).",
+        help="target number of parts.  Effective byte limit becomes "
+             "total_bytes/N, capped at the hard limit.  The actual "
+             "count may differ because diff units are atomic at their "
+             "preferred granularity (a hunk is never split mid-"
+             "change-block unless it alone exceeds the limit).",
     )
     mode_group.add_argument(
         "--max-part-bytes", type=int, default=None, metavar="N",
-        help="fit mode with a custom byte limit.  Default: the "
-             "constant DEFAULT_MAX_PART_BYTES in dumps_split.py "
-             "(125 KiB).  Parts are iteratively recomputed with "
-             "more splits until every part is smaller than N.",
+        help="hard byte limit per part.  Default: the constant "
+             "DEFAULT_MAX_PART_BYTES in diff_split.py (125 KiB).",
     )
 
     p.add_argument(
@@ -1546,12 +1367,11 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--resume_index_at", nargs="?", const=0, default=None, type=int,
         metavar="N",
         help="Without N: skip parts already marked completed in "
-             "progress.json (pre-2026-11-16 behaviour).  With N>=1: "
-             "start at part N — parts 1..N-1 are skipped "
-             "unconditionally and progress.json's completed list is "
-             "NOT consulted; useful when a part hung mid-run.  In "
-             "either mode, if the cwd (or --workspace DIR) is an "
-             "existing split_send workspace, FILE may be omitted.",
+             "progress.json.  With N>=1: start at part N — parts "
+             "1..N-1 are skipped unconditionally and progress.json's "
+             "completed list is NOT consulted; useful when a part hung "
+             "mid-run.  In either mode, if the cwd (or --workspace DIR) "
+             "is an existing split_send workspace, FILE may be omitted.",
     )
     p.add_argument(
         "--reply-timeout", type=float, default=60.0, metavar="SECONDS",
@@ -1638,7 +1458,7 @@ def register(sub: argparse._SubParsersAction) -> None:
     )
     p.add_argument(
         "--split-timeout", type=float, default=300.0,
-        help="timeout for dumps_split.py (default: 300)",
+        help="timeout for diff_split.py (default: 300)",
     )
     p.add_argument(
         "--gap", type=float, default=0.0,
