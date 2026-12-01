@@ -203,6 +203,7 @@ DEFAULT_INCLUDE_DIRS = []
 # DEFAULT_INCLUDE_DIRS = ['pgruntime', 'controlnets', 'workbench', 'magi',]
 # DEFAULT_INCLUDE_DIRS = ['pgruntime', 'controlnets', ]
 # DEFAULT_INCLUDE_DIRS = ['rmbg', 'outpaint', ]
+# DEFAULT_INCLUDE_DIRS = ['rmbg', 'inpaint', 'pgruntime',]
 
 
 # Filename substrings whitelist: if NON-EMPTY, a file is only kept when its

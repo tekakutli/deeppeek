@@ -69,7 +69,7 @@ PASTEBIN_PATH = "/tmp/pastebin.txt"
 
 _INSTRUCTION = (
     "give me all the paths of files mentioned in this text, "
-    "give me a oneliner for a command, no commas:"
+    "give me a oneliner for a command, no commas only whitespaces:"
 )
 
 _OPEN = "<<<BEGIN_TEXT>>>"

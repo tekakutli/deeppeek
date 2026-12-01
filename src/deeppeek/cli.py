@@ -34,6 +34,7 @@ _SUBCOMMAND_MODULES = {
     "paths":        "paths",
     "answer":       "answer",
     "editor":       "editor",
+    "apply_todo":   "apply_todo",
 }
 
 
