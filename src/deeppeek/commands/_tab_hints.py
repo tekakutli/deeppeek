@@ -11,37 +11,40 @@ targets:
     --container NAME        new tab in container NAME
     --container-id ID       new tab in raw cookieStoreId ID
 
+Site selection is not a tab hint.  The `--model` value determines
+which web chat site the daemon targets:
+
+    --model gemini_model    → Gemini (gemini.google.com)
+    --model deeppeek_model  → DeepSeek (chat.deepseek.com)
+
+Both are registered as llama-swap peers pointing at the same deeppeek
+daemon; the daemon maps the model name to a site via
+`daemon/models.py` `resolve_model()`.  See the daemon's `--site` for
+the fallback used when a model name is not in the registry.
+
 `--reuse-tab-by` complements `deeppeek daemon --which-tab`, which
-prints the id of the currently-focused DeepSeek tab.  Scriptable:
+prints the id of the currently-focused chat tab.  Scriptable:
 
     TAB=$(deeppeek daemon --which-tab)
-    deeppeek answer --reuse-tab-by "$TAB" "hi"
+    deeppeek answer --reuse-tab-by "$TAB" --model gemini_model "hi"
 
 Tab hints only take effect when `--url` points at the deeppeek
 daemon.  Intermediaries (llama-swap etc.) must preserve the
 `deeppeek` request-body field for the hints to reach the daemon.
-
-Pulled out of answer.py so editor.py can share it verbatim — the
-predecessor of this module was the `--tab-id` flag on `answer`,
-which editor.py never picked up.  Keeping the two commands on the
-same helper guarantees they stay in lockstep next time the flag
-names change (e.g. the daemon's `--reuse-tab-id` →
-`--reuse-tab-by` rename).
 """
 import sys
 
 
 def register_tab_flags(p):
-    """Add the six tab-hint flags to argparse parser `p`."""
+    """Add the tab-hint flags to argparse parser `p`."""
     mode_group = p.add_mutually_exclusive_group()
     mode_group.add_argument(
         "--new-tab", action="store_true",
-        help="Open a new DeepSeek tab for this request (default).",
+        help="Open a new chat tab for this request (default).",
     )
     mode_group.add_argument(
         "--reuse-tab", action="store_true",
-        help="Reuse the currently active DeepSeek tab.  Container "
-             "flags are not compatible with this mode.",
+        help="Reuse the currently active chat tab.",
     )
     mode_group.add_argument(
         "--reuse-tab-in", default=None, metavar="NAME",
@@ -78,8 +81,10 @@ def build_tab_hints(args):
     """Translate parsed tab flags into a `deeppeek.tab` payload.
 
     Returns None when no tab hint was given; otherwise a dict with at
-    least `mode`.  Raises SystemExit(1) — printing to stderr — on
-    invalid combinations.
+    least `mode`.  Site selection is not represented here — the
+    daemon derives it from the `model` field of the request (see
+    `daemon/models.py`).  Raises SystemExit(1) — printing to stderr —
+    on invalid combinations.
 
     Both commands call this before any network work, so bad
     combinations fail fast without opening tabs or binding ports.

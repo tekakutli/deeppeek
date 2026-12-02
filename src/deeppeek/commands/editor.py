@@ -48,19 +48,20 @@ nested target needs it.
 
 Tab hints
 ---------
-Same six flags as `deeppeek answer` (`--new-tab`, `--container`,
-`--container-id`, `--reuse-tab`, `--reuse-tab-in`,
-`--reuse-tab-by`), validated and translated by `_tab_hints.py`.
-They travel to the daemon in the request body under
-`deeppeek.tab`, so they only take effect when `--url` points at a
-deeppeek daemon and it honours them.  E.g.:
+Tab-routing flags are shared with `deeppeek answer` and defined,
+validated, and translated in `_tab_hints.py` (see its docstring or
+`--help` for the full catalog of flags and examples).  They travel to
+the daemon in the request body under `deeppeek.tab`, so they only take
+effect when `--url` points at a deeppeek daemon and it honours them.
+E.g.:
 
     TAB=$(deeppeek daemon --which-tab)
     deeppeek editor --reuse-tab-by "$TAB" --script rewrite "rewrite this"
 
-In daemon mode (interactive Copy Turn), the hint applies to every
-turn — each click routes through the pinned tab.  That's usually
-what you want; if it isn't, don't combine daemon mode with a pin.
+In daemon mode (interactive Copy Turn), any configured tab hint
+applies to every turn — each click routes according to the same
+hint.  That's usually what you want; if it isn't, omit tab-pinning
+flags in daemon mode.
 """
 from __future__ import annotations
 
@@ -195,8 +196,8 @@ def _run_stage(input_value, args, script_mod, script_name,
     LLM when the nested target requires it.
 
     `deeppeek_hints` is forwarded verbatim to `client.call` so the
-    daemon (when the LLM URL points at it) can route the request to
-    the tab the user pinned with `--reuse-tab-by`.
+    daemon (when the LLM URL points at it) can route the request
+    according to the caller's tab hints.
     """
     stage_t0 = time.monotonic()
 
@@ -354,7 +355,7 @@ def _run_daemon(args, script_mod, script_name, session_dir,
         print(f"\nEditor installed.", file=sys.stderr)
         print(f"Script: {script_name}", file=sys.stderr)
         print(f"Session dir: {session_dir}", file=sys.stderr)
-        print(f"Click any Copy Turn button in the DeepSeek tab.",
+        print(f"Click any Copy Turn button in the chat tab.",
               file=sys.stderr)
         print(f"Press Ctrl+C to stop and uninstall.\n",
               file=sys.stderr)

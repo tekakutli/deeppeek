@@ -8,14 +8,26 @@
 
 const DSX_PORTS = [8765, 8767];
 
+const SITE_URLS = {
+  deepseek: "https://chat.deepseek.com/",
+  gemini: "https://gemini.google.com/app",
+};
+
 const SUPPORTED_DOMAINS = [
   "https://chat.deepseek.com/",
+  "https://gemini.google.com/",
   "https://chat.qwen.ai/",
   "https://chat.qwen.com/",
 ];
 
 function isSupportedTab(tab) {
   return tab && tab.url && SUPPORTED_DOMAINS.some(domain => tab.url.startsWith(domain));
+}
+
+function resolveSiteUrl(site, url) {
+  if (url) return url;
+  if (site && SITE_URLS[site]) return SITE_URLS[site];
+  return SITE_URLS.deepseek;
 }
 
 // Per-port SSE connection state: connections.get(port) = {

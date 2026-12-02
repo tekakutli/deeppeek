@@ -1,10 +1,9 @@
-"""`deeppeek pipe` — attach files to the active DeepSeek tab.
+"""`deeppeek pipe` — attach files to the active chat tab (DeepSeek or Gemini).
 
 Reads each file, base64-encodes it, waits for the extension's SSE
 connection, then broadcasts an `attach` event.  The extension forwards
 to the content script, which calls `__dsx_attach_json` in the page
-world (`dragover`+`drop` on the textarea's parent, with a
-`file-input` fallback), then POSTs an ack back.
+world using a site-compartmentalized adapter (DeepSeek or Gemini).
 
 Directory entries in the argument list are skipped with a note —
 this makes `deeppeek pipe dir/*` safe even when `dir/` contains
@@ -22,12 +21,11 @@ local-server path (the original behaviour).
 
 `--append-txt`: for any file whose extension is NOT in
 _RAW_EXTENSIONS, append `.txt` to the payload filename before
-sending.  DeepSeek's uploader accepts only a narrow set of
-extensions; appending `.txt` to a `.json`/`.yaml`/etc. file is a
-pragmatic workaround when the user needs those bytes in the
-conversation.  The MIME type is recomputed from the new name (so
-`config.yaml` becomes `config.yaml.txt` with mime `text/plain`),
-and the original file on disk is untouched.
+sending.  Appending `.txt` to a `.json`/`.yaml`/etc. file is a
+pragmatic workaround when an uploader restricts extensions.  The MIME
+type is recomputed from the new name (so `config.yaml` becomes
+`config.yaml.txt` with mime `text/plain`), and the original file on
+disk is untouched.
 """
 import argparse
 import base64
@@ -38,20 +36,24 @@ from pathlib import Path
 from ._composer import submit_request
 
 
-# File extensions DeepSeek accepts natively.  With --append-txt, a
-# file whose suffix is not in this set gets `.txt` appended to its
-# payload name, so the upload is not rejected by the composer.
+# File extensions accepted natively without `--append-txt` remapping.
 _RAW_EXTENSIONS = frozenset({".py", ".sh", ".txt", ".md", ".js"})
+_TARGETS = ("auto", "deepseek", "gemini")
 
 
 def register(sub: argparse._SubParsersAction) -> None:
     p = sub.add_parser(
         "pipe",
-        help="Attach files to the active DeepSeek tab (via the extension)",
+        help="Attach files to the active chat tab via the extension",
     )
     p.add_argument(
         "files", nargs="+", type=Path, metavar="FILE",
         help="files to attach (directories in the list are skipped)",
+    )
+    p.add_argument(
+        "--target", choices=_TARGETS, default="auto",
+        help="target chat interface: auto-detect from page, deepseek, or "
+             "gemini (default: auto)",
     )
     p.add_argument(
         "--serial", action="store_true",
@@ -66,10 +68,10 @@ def register(sub: argparse._SubParsersAction) -> None:
         "--append-txt", action="store_true",
         help="for any file whose extension is NOT in "
              f"{sorted(_RAW_EXTENSIONS)}, append `.txt` to the "
-             "payload filename before sending so DeepSeek's "
-             "uploader accepts it.  The MIME type is recomputed "
-             "from the new name (usually text/plain).  The "
-             "original file on disk is untouched.",
+             "payload filename before sending so strict uploaders "
+             "accept it.  The MIME type is recomputed from the new "
+             "name (usually text/plain).  The original file on disk "
+             "is untouched.",
     )
     p.add_argument(
         "--timeout", type=float, default=30.0, metavar="SECONDS",
@@ -93,8 +95,7 @@ def _payload_name(path: Path, append_txt: bool) -> str:
 
     Without --append-txt (or when the extension is already one of the
     accepted ones), this is just the file's basename.  Otherwise a
-    `.txt` suffix is appended, so DeepSeek's uploader sees a
-    supported extension even when the underlying bytes are not text.
+    `.txt` suffix is appended.
 
     Extension comparison is case-insensitive: `FOO.PY` counts as
     `.py`.  Files with no suffix (`Makefile`, `.env`) also get the
@@ -161,18 +162,26 @@ def run(args: argparse.Namespace) -> int:
     # ---- dispatch via daemon relay or local ExportServer --------
     delay_ms = int(args.delay * 1000) if args.serial else 0
     mode = "serial" if args.serial else "batch"
-    print(f"Attaching {len(payload_files)} file(s) in {mode} mode...",
-          file=sys.stderr)
+    target = getattr(args, "target", "auto")
+    print(f"Attaching {len(payload_files)} file(s) in {mode} mode "
+          f"(target={target})...", file=sys.stderr)
 
     rc, result = submit_request(
         "attach",
-        {"files": payload_files, "opts": {"delay_ms": delay_ms}},
+        {
+            "files": payload_files,
+            "opts": {"delay_ms": delay_ms, "target": target},
+        },
         timeout=args.timeout, ack_name="attach",
         port=args.port,
     )
 
     if rc == 1:
         return 1
+
+    resolved_target = result.get("target") or (
+        target if target != "auto" else "chat UI"
+    )
 
     if rc == 2:
         print(f"Attach failed: {result.get('reason') or '(no reason given)'}",
@@ -193,13 +202,13 @@ def run(args: argparse.Namespace) -> int:
     previews_before = int(result.get("previews_before") or 0)
     previews_after = int(result.get("previews_after") or 0)
     previews_added = previews_after - previews_before
-    print(f"Attached {dispatched}/{total} file(s) via {method}.",
-          file=sys.stderr)
+    print(f"Attached {dispatched}/{total} file(s) via {method} "
+          f"({resolved_target}).", file=sys.stderr)
     if previews_added > 0:
         print(f"  {previews_added} new preview(s) rendered in the "
               f"chat input.", file=sys.stderr)
     elif previews_added == 0 and total > 0:
         print(f"  Warning: no previews appeared.  The drop was "
-              f"accepted but DeepSeek may have rejected the file(s).",
-              file=sys.stderr)
+              f"accepted but {resolved_target} may have rejected the "
+              f"file(s).", file=sys.stderr)
     return 0

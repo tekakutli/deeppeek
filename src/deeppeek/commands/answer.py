@@ -35,27 +35,31 @@ instruction, separated from the file contents by a blank line:
 
 Tab hints
 ---------
-When the URL points at a deeppeek daemon, the flags below travel to
-the daemon in the request body under `deeppeek.tab` and let you pick
-which browser tab the request runs in:
+Tab-routing flags are shared with `deeppeek editor` and defined,
+validated, and translated in `_tab_hints.py`.  When `--url` points
+directly at a deeppeek daemon (e.g.
+http://localhost:8766/v1/chat/completions), any passed hints travel in
+the request body under `deeppeek.tab` and govern how the daemon picks
+or opens a browser tab.  Intermediaries like llama-swap must preserve
+the `deeppeek` body field for hints to reach the daemon.
 
-  · --new-tab                 (default) open a new tab
-  · --container NAME          open a new tab in the named Firefox
-                              container
-  · --container-id ID         open a new tab in the raw cookieStoreId
-  · --reuse-tab               reuse whichever tab is currently active
-  · --reuse-tab-in NAME       reuse an existing tab in container NAME,
-                              or create one if none exists
-  · --reuse-tab-by TAB_ID     pin to an already-known tab id
-                              (get one from `deeppeek daemon --which-tab`)
+The target web chat *site* is selected via `--model`, not a separate
+flag:
 
-Tab hints only take effect when `--url` points directly at the
-daemon (e.g. http://localhost:8766/v1/chat/completions).  An
-intermediary like llama-swap must preserve the `deeppeek` body field
-for hints to reach the daemon.
+    deeppeek answer --model gemini_model "summarize this"
+    deeppeek answer --model deeppeek_model "summarize this"
 
-The flag definitions and validation live in `_tab_hints.py` so they
-stay in lockstep with `deeppeek editor`.
+`gemini_model` and `deeppeek_model` must both be registered in
+llama-swap as peers pointing at the deeppeek daemon (see
+`llama-swap/config.yaml` `peers:`).  The daemon maps the model name
+to a site via `daemon/models.py` `resolve_model()`.
+
+Example (pin to a container):
+
+    deeppeek answer --model gemini_model --container work "summarize this"
+
+See `_tab_hints.py` (or `--help`) for the full catalog of tab-hint
+flags and examples.
 """
 from __future__ import annotations
 
@@ -85,7 +89,13 @@ def register(sub):
              "(optional when --file is given)",
     )
     p.add_argument("--url", default=DEFAULT_LLM_URL)
-    p.add_argument("--model", default=DEFAULT_LLM_MODEL)
+    p.add_argument(
+        "--model", default=DEFAULT_LLM_MODEL,
+        help="LLM model name (also the llama-swap routing key).  "
+             "When pointing at the deeppeek daemon, `gemini_model` "
+             "selects the Gemini web chat and `deeppeek_model` the "
+             "DeepSeek web chat.",
+    )
     p.add_argument("--timeout", type=int, default=DEFAULT_LLM_TIMEOUT)
     p.add_argument("--max-tokens", type=int, default=512)
     p.add_argument("--temperature", type=float, default=0.2)

@@ -22,7 +22,7 @@
 // `createTabWithContainer` accepts a 5th `reuse` argument:
 //
 //   · undefined / "never"  (default)  — always create a new tab
-//   · "if_exists"          — find a DeepSeek tab in the requested
+//   · "if_exists"          — find a matching site tab in the requested
 //                            container; activate and reuse it if
 //                            exactly one exists, else fall through
 //                            to creating a new tab.  Multiple
@@ -38,22 +38,29 @@
 // `open-tab` before navigation completes causes the daemon to
 // log `about:blank` and forces a submit retry while the content
 // script boots.  Both the create and reuse paths now wait for
-// `tabs.onUpdated {status: "complete"}` with the target URL on
-// `chat.deepseek.com` before acking.  Bounded by
-// `TAB_LOAD_TIMEOUT_MS`; on timeout the caller receives whatever
-// `tabs.get` reports and the daemon's submit retry covers the
-// remainder.
+// `tabs.onUpdated {status: "complete"}` on the target host before
+// acking.  Bounded by `TAB_LOAD_TIMEOUT_MS`; on timeout the caller
+// receives whatever `tabs.get` reports and the daemon's submit retry
+// covers the remainder.
 
 // ---- tab load wait -----------------------------------------------
 
 // Bound on waiting for a freshly-created tab to reach status
-// "complete" on chat.deepseek.com.  15 s is well above the typical
+// "complete" on the target host.  15 s is well above the typical
 // 1–3 s and leaves headroom for slow networks without making a
 // genuinely-broken tab hang the daemon (TAB_OPEN_TIMEOUT is 30 s).
 const TAB_LOAD_TIMEOUT_MS = 15000;
-const DEEPSEEK_HOST = "chat.deepseek.com";
 
-function waitForTabComplete(tabId, timeoutMs) {
+function hostForUrl(url) {
+  try {
+    return new URL(url).host;
+  } catch (_) {
+    return "chat.deepseek.com";
+  }
+}
+
+function waitForTabComplete(tabId, targetUrl, timeoutMs) {
+  const targetHost = hostForUrl(targetUrl);
   return new Promise((resolve) => {
     let done = false;
     const finish = (tab) => {
@@ -68,7 +75,7 @@ function waitForTabComplete(tabId, timeoutMs) {
       if (changedId !== tabId) return;
       if (changeInfo.status !== "complete") return;
       const url = (tab && tab.url) || "";
-      if (!url.includes(DEEPSEEK_HOST)) {
+      if (!url.includes(targetHost)) {
         // The tab completed but on the wrong page (about:blank,
         // error page, redirect chain mid-flight).  Keep waiting
         // for the real navigation.
@@ -82,7 +89,7 @@ function waitForTabComplete(tabId, timeoutMs) {
     browser.tabs.get(tabId).then((t) => {
       if (t && t.status === "complete"
           && typeof t.url === "string"
-          && t.url.includes(DEEPSEEK_HOST)) {
+          && t.url.includes(targetHost)) {
         finish(t);
       }
     }).catch(() => {});
@@ -257,7 +264,7 @@ async function createTabWithContainer(
         // Already loaded in practice; still bound with a short
         // wait so the final URL we report is the real one, not
         // whatever tabs.query happened to snapshot.
-        const ready = await waitForTabComplete(t.id, 3000);
+        const ready = await waitForTabComplete(t.id, url, 3000);
         const finalTab = ready
           || await browser.tabs.get(t.id).catch(() => t);
         const resp = {
@@ -272,14 +279,15 @@ async function createTabWithContainer(
         return resp;
       }
       if (found.tabs.length > 1) {
-        // Ambiguous: two DeepSeek tabs in the same container.  The
+        // Ambiguous: two matching tabs in the same container.  The
         // daemon cannot safely pick one for the user — surface the
         // list so they can close extras or use --container-id /
         // --tab-id to pick explicitly.
+        const host = hostForUrl(url);
         return {
           success: false,
           reason:
-            `multiple DeepSeek tabs in container ` +
+            `multiple ${host} tabs in container ` +
             `${JSON.stringify(resolved.cookieStoreId || "default")} ` +
             `(${found.tabs.length}); close extras or use ` +
             `--container-id / --tab-id to disambiguate`,
@@ -303,9 +311,9 @@ async function createTabWithContainer(
 
     // `tabs.create` resolves with a tab whose `url` is typically
     // "about:blank" until navigation commits.  Wait for the page
-    // to actually land on chat.deepseek.com so the daemon's ack
+    // to actually land on the target host so the daemon's ack
     // carries a real URL and submit fires against a live composer.
-    const ready = await waitForTabComplete(tab.id, TAB_LOAD_TIMEOUT_MS);
+    const ready = await waitForTabComplete(tab.id, url, TAB_LOAD_TIMEOUT_MS);
     if (logTag) {
       if (ready) {
         console.log(
@@ -338,7 +346,7 @@ async function createTabWithContainer(
 
 async function handleOpenTabMsg(msg) {
   return await createTabWithContainer(
-    msg.url || "https://chat.deepseek.com/",
+    resolveSiteUrl(msg.site, msg.url),
     msg.container || null,
     msg.container_id || null,
     "[msg]",

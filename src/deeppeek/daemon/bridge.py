@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 
+from .models import resolve_model
 from .serialize import serialize_messages
 
 
@@ -19,6 +20,12 @@ WATCH_START_TIMEOUT = 10.0
 # loads are caught by the retry loop.
 TAB_WAIT_DEFAULT = 0.5
 WATCH_MAX_WAIT = 600.0
+
+SITES: dict[str, str] = {
+    "deepseek": "https://chat.deepseek.com/",
+    "gemini": "https://gemini.google.com/app",
+}
+DEFAULT_SITE = "deepseek"
 
 # How long the extension waits for ANY first content (thinking or
 # answer) before declaring submit failure.  The historical 120s
@@ -53,14 +60,26 @@ class BrowserBridge:
         container    str | None      (mode == "new" / "reuse_in_container")
         container_id str | None      (mode == "new" / "reuse_in_container")
         tab_id       int | None      (mode == "by_id")
+        site         "deepseek" | "gemini"  (legacy explicit override)
 
-    `mode == "new"` opens a fresh tab (in `container` / `container_id`
-    when given).  `reuse_active` targets whichever tab is focused
-    (no tab id is sent).  `reuse_in_container` asks the extension to
-    find an existing tab in the container and reuse it, opening a
-    new one only if none exists — the extension honours the
-    `reuse: "if_exists"` field of the `open-tab` payload.
-    `by_id` skips `open-tab` entirely and pins to the given tab id.
+    The target web chat *site* is normally derived from the `model`
+    argument (via `daemon/models.py` `resolve_model()`): e.g.
+    `--model gemini_model` → Gemini, `--model deeppeek_model` (and
+    `deepseek-web` / `deepseek-reasoner-web`) → DeepSeek.  Unknown
+    models fall back to the daemon's `--site` default.  An explicit
+    `site` in `tab_options` still wins for backward compatibility,
+    but the answer/editor commands no longer send one — they use
+    `--model` instead.
+
+    `mode == "new"` opens a fresh tab for the resolved site (in
+    `container` / `container_id` when given).  `reuse_active` targets
+    whichever tab is focused (no tab id is sent).  `reuse_in_container`
+    asks the extension to find an existing tab in the container
+    (matching `site`) and reuse it, opening a new one only if none
+    exists — the extension honours the `reuse: "if_exists"` field of
+    the `open-tab` payload.  `by_id` skips `open-tab` entirely and
+    pins to the given tab id; site is ignored in this mode (the tab's
+    URL determines its site).
 
     `get_active_tab()` is a read-only query used by
     `deeppeek daemon --which-tab` to discover a tab id to pass to
@@ -82,6 +101,7 @@ class BrowserBridge:
         server,
         *,
         default_mode: str = "new",
+        default_site: str = DEFAULT_SITE,
         default_container: str | None = None,
         default_container_id: str | None = None,
         default_tab_id: int | None = None,
@@ -94,8 +114,11 @@ class BrowserBridge:
         if default_mode not in (
                 "new", "reuse_active", "reuse_in_container", "by_id"):
             raise ValueError(f"unknown default_mode: {default_mode!r}")
+        if default_site not in SITES:
+            raise ValueError(f"unknown default_site: {default_site!r}")
         self.server = server
         self.default_mode = default_mode
+        self.default_site = default_site
         self.default_container = default_container
         self.default_container_id = default_container_id
         self.default_tab_id = default_tab_id
@@ -126,7 +149,7 @@ class BrowserBridge:
             # must not leak into this one.
             self.tab_id = None
             try:
-                self._prepare_tab(tab_options)
+                self._prepare_tab(tab_options, model)
                 prompt = serialize_messages(messages)
                 self._submit(prompt)
                 yield from self._watch()
@@ -178,26 +201,52 @@ class BrowserBridge:
             except queue.Empty:
                 break
 
-    def _resolve_tab_options(self, request_opts: dict | None) -> dict:
-        """Merge request-level tab options over daemon defaults."""
+    def _resolve_tab_options(self, request_opts: dict | None,
+                             model: str | None = None) -> dict:
+        """Merge model-derived site + request-level tab options over
+        daemon defaults.
+
+        Priority (lowest to highest):
+            1. daemon `default_site` (--site fallback)
+            2. `model`'s spec.site (via `resolve_model`)
+            3. `request_opts["site"]` (legacy explicit override)
+
+        The answer/editor commands no longer send `site` — the model
+        name is the source of truth.  Keeping layer 3 in place means
+        an out-of-tree caller that still includes `deeppeek.tab.site`
+        in its request body keeps working.
+        """
         opts = {
             "mode": self.default_mode,
+            "site": self.default_site,
             "container": self.default_container,
             "container_id": self.default_container_id,
             "tab_id": self.default_tab_id,
         }
+        # Layer 2: model-derived site.
+        if model:
+            spec = resolve_model(model)
+            if spec.site is not None:
+                opts["site"] = spec.site
+        # Layer 3: explicit request_opts (backward compat).
         if request_opts:
-            for key in ("mode", "container", "container_id", "tab_id"):
+            for key in ("mode", "site", "container", "container_id",
+                        "tab_id"):
                 if key in request_opts and request_opts[key] is not None:
                     opts[key] = request_opts[key]
         if opts["mode"] not in (
                 "new", "reuse_active", "reuse_in_container", "by_id"):
             raise BridgeError(f"unknown tab mode: {opts['mode']!r}")
+        if opts["site"] not in SITES:
+            raise BridgeError(f"unknown site: {opts['site']!r}")
         return opts
 
-    def _prepare_tab(self, request_opts: dict | None = None) -> None:
-        opts = self._resolve_tab_options(request_opts)
+    def _prepare_tab(self, request_opts: dict | None = None,
+                     model: str | None = None) -> None:
+        opts = self._resolve_tab_options(request_opts, model)
         mode = opts["mode"]
+        site = opts["site"]
+        url = SITES[site]
 
         if mode == "reuse_active":
             print("[daemon] reusing active tab", file=sys.stderr)
@@ -213,7 +262,7 @@ class BrowserBridge:
             return
 
         # mode is "new" or "reuse_in_container"
-        payload: dict = {"url": "https://chat.deepseek.com/"}
+        payload: dict = {"url": url, "site": site}
         container_desc = ""
         if opts.get("container"):
             payload["container"] = opts["container"]
@@ -230,12 +279,12 @@ class BrowserBridge:
                     "container or container_id")
             payload["reuse"] = "if_exists"
             print(
-                f"[daemon] find-or-open DeepSeek tab{container_desc}",
+                f"[daemon] find-or-open {site} tab{container_desc}",
                 file=sys.stderr,
             )
         else:
             print(
-                f"[daemon] opening new DeepSeek tab{container_desc}",
+                f"[daemon] opening new {site} tab{container_desc}",
                 file=sys.stderr,
             )
 
@@ -376,7 +425,7 @@ class BrowserBridge:
                     err_text = error.get("text", "(no text)")
                     err_hint = error.get("hint") or ""
                     err_msg = (
-                        f"DeepSeek error [{err_cat}]: {err_text}"
+                        f"Site error [{err_cat}]: {err_text}"
                     )
                     if err_hint:
                         err_msg += f" — {err_hint}"
@@ -397,9 +446,9 @@ class BrowserBridge:
                             "keypress (e.g. Anti-recall)\n"
                             "  · another browser extension is "
                             "listening on the composer\n"
-                            "  · the DeepSeek tab is not responsive\n"
+                            "  · the chat tab is not responsive\n"
                             "Try disabling interfering userscripts, or "
-                            "reloading the DeepSeek tab (F5), then "
+                            "reloading the chat tab (F5), then "
                             "retry."
                         )
                     if reason == "no_first_content":
@@ -412,10 +461,15 @@ class BrowserBridge:
                             "DEEPPEEK_FIRST_CONTENT_TIMEOUT_MS if the "
                             "thinking phase is legitimately long.)"
                         )
-                    if reason == "no_deepseek_tab":
+                    if reason in (
+                            "no_deepseek_tab",
+                            "no_chat_tab",
+                            "no_target_tab",
+                            "no_supported_tab",
+                            "pinned tab closed or navigated away",
+                    ):
                         raise BridgeError(
-                            "the DeepSeek tab closed or navigated away "
-                            "mid-watch"
+                            "the chat tab closed or navigated away mid-watch"
                         )
                     if reason == "poll_error":
                         raise BridgeError(

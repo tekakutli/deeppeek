@@ -111,8 +111,9 @@ def composer_session(port: int = 8765, timeout: float = 30.0):
         if not server.wait_for_extension(timeout=timeout):
             print("error: no extension connected within timeout.",
                   file=sys.stderr)
-            print("  make sure Zen is open, the extension is loaded, and a "
-                  "deepseek.com tab is active.", file=sys.stderr)
+            print("  make sure the browser is open, the extension is "
+                  "loaded, and a supported chat tab is active.",
+                  file=sys.stderr)
             yield None
             return
 

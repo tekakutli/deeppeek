@@ -79,6 +79,7 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .bridge import BridgeError
+from .models import DEFAULT_MODEL, REGISTRY
 
 
 # How often to emit a keepalive comment while the bridge is blocked.
@@ -95,6 +96,11 @@ class OpenAIHandler(BaseHTTPRequestHandler):
     def log_message(self, *args, **kwargs):
         pass  # keep the terminal quiet; aider has its own logs
 
+    def _default_model(self) -> str:
+        if getattr(self.bridge, "default_site", None) == "gemini":
+            return "gemini-web"
+        return DEFAULT_MODEL
+
     # ---- HTTP verbs ------------------------------------------------
 
     def do_POST(self):
@@ -110,6 +116,8 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                                    "invalid_request_error"))
             return
 
+        model = req.get("model") or self._default_model()
+
         # Probe short-circuit.  A caller that only wants to check
         # reachability sets X-Deeppeek-Probe: 1; we return a valid
         # but empty completion without touching the bridge.  The
@@ -118,7 +126,6 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         # their side, so nothing else in the ecosystem needs to
         # change.
         if self.headers.get("X-Deeppeek-Probe"):
-            model = req.get("model", "deepseek-web")
             empty = _completion_payload(model, "", {
                 "prompt_tokens": 1,
                 "completion_tokens": 0,
@@ -127,7 +134,6 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             self._json(200, empty)
             return
 
-        model = req.get("model", "deepseek-web")
         messages = req.get("messages") or []
         stream = bool(req.get("stream", False))
 
@@ -168,15 +174,17 @@ class OpenAIHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/v1/models":
+            created = int(time.time())
             self._json(200, {
                 "object": "list",
                 "data": [
                     {
-                        "id": "deepseek-web",
+                        "id": model_id,
                         "object": "model",
-                        "created": int(time.time()),
+                        "created": created,
                         "owned_by": "deeppeek",
-                    },
+                    }
+                    for model_id in REGISTRY
                 ],
             })
         elif self.path == "/deeppeek/active-tab":

@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "DeepSeek Chat Exporter (DSX)",
   "version": "0.4.0",
-  "description": "Send a DeepSeek conversation to the deeppeek CLI for Markdown export.",
+  "description": "Send a DeepSeek or Gemini conversation to the deeppeek CLI for Markdown export.",
   "browser_specific_settings": {
     "gecko": {
       "id": "dsx@local",
@@ -23,6 +23,7 @@
   ],
   "host_permissions": [
     "https://chat.deepseek.com/*",
+    "https://gemini.google.com/*",
     "https://chat.qwen.ai/*",
     "https://chat.qwen.com/*",
     "http://127.0.0.1/*",
@@ -57,6 +58,7 @@
     {
       "matches": [
         "https://chat.deepseek.com/*",
+        "https://gemini.google.com/*",
         "https://chat.qwen.ai/*",
         "https://chat.qwen.com/*"
       ],
@@ -68,6 +70,8 @@
     {
       "resources": [
         "injected.js",
+        "injected-site-deepseek.js",
+        "injected-site-gemini.js",
         "injected-idb.js",
         "injected-fiber.js",
         "injected-error-patterns.js",
@@ -86,6 +90,7 @@
       ],
       "matches": [
         "https://chat.deepseek.com/*",
+        "https://gemini.google.com/*",
         "https://chat.qwen.ai/*",
         "https://chat.qwen.com/*"
       ]

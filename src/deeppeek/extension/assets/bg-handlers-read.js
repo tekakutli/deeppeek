@@ -12,12 +12,12 @@
 // (injected-watch.js) and POSTs watch-delta/watch-done directly to
 // /export.  This file's `handleWatch` only runs the legacy polling
 // fallback when the MutationObserver path can't be started.  Both
-// paths now check for DeepSeek error banners (quota, rate-limit,
-// model unavailable) and report `reason: "error_banner"` with a
+// paths now check for error banners (quota, rate-limit, model
+// unavailable) and report `reason: "error_banner"` with a
 // structured `error` payload — so the daemon raises a BridgeError
 // instead of returning stale content from a previous turn.
 //
-// The polling fallback uses DSX_DETECT_ERROR (content.js → page
+// The polling fallback uses DSX_DETECT_ERROR (content.js -> page
 // world __dsx_detect_error_json) once per poll.  A simple in-flight
 // guard prevents overlapping polls while that extra round-trip is
 // in flight.
@@ -219,7 +219,7 @@ async function handleWatch(data, port) {
   if (!isSupportedTab(tab)) {
     const reason = strictPin
       ? "pinned tab closed or navigated away"
-      : "no_deepseek_tab";
+      : "no_supported_tab";
     await postAck(port, {
       __ack: "watch-done",
       batch_id: batchId,
@@ -282,7 +282,7 @@ async function handleWatch(data, port) {
     if (stopped || inFlight) return;
     inFlight = true;
     try {
-      // ---- NEW: error-banner check FIRST ----
+      // ---- error-banner check FIRST ----
       try {
         const errResp = await browser.tabs.sendMessage(tab.id, {
           type: "DSX_DETECT_ERROR",
@@ -295,12 +295,7 @@ async function handleWatch(data, port) {
           await pollStop("error_banner", errResp.error);
           return;
         }
-      } catch (_) {
-        // Older content.js without DSX_DETECT_ERROR support — fall
-        // through; error detection will be missed on this poll but
-        // the primary MutationObserver path already covers the
-        // common case.
-      }
+      } catch (_) {}
 
       if (Date.now() - startedAt > maxDuration) {
         await pollStop("max_duration"); return;

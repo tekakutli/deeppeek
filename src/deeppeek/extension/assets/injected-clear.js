@@ -1,88 +1,117 @@
 // =====================================================================
 // injected-clear.js — composer clearing (STABILITY TIER 3, VOLATILE)
 // =====================================================================
-//
-// Removes attached file chips and empties the textarea.  This is
-// the most volatile file in the tree because it depends on:
-//
-//   · the chip selector `.ds-animated-size-item` — a DeepSeek
-//     internal class name
-//   · the remove-button being the last `div[tabindex="0"]` inside
-//     the chip
-//   · React attaching `__reactProps$…` to that button and its
-//     `onClick` being the actual removal path (a DOM `.click()`
-//     does not trigger React's state update)
-//
-// When DeepSeek reworks its chip UI, this file needs editing.
-// Isolating it means the volatile bit can be updated without
-// touching the composer-typing path (injected-composer.js), which
-// is stable by comparison.
-//
-// STRICT MODE (2026-11-15)
-// ========================
-// When `opts.strict_composer` is true, `doClear` resolves the
-// textarea via `__dsx__.resolveTargetComposer({strict_composer: true})`
-// instead of the old `document.querySelector('textarea')`.  This
-// ensures we clear the SPECIFIC composer we bound to, not whatever
-// textarea happens to be first in the DOM.
-//
-// `injected-clear.js` loads AFTER `injected-composer.js` in
-// content.js's PAGE_WORLD_SCRIPTS, so `resolveTargetComposer` is
-// guaranteed to be defined by the time `doClear` runs at runtime.
-//
-// Exports on `window.__dsx__`:
-//
-//   doClear(opts) → {success, files_removed, files_remaining, ...}
-//
-// Bridge entry point (defined on `window`):
-//
-//   window.__dsx_clear_json(argsJson)
 (function () {
   "use strict";
   if (!window.__dsx__) window.__dsx__ = {};
 
-  async function doClear(opts) {
-    const strict = !!(opts && opts.strict_composer);
+  function _siteAdapter() {
+    if (typeof window.__dsx__.getSiteAdapter === "function") {
+      return window.__dsx__.getSiteAdapter();
+    }
+    return null;
+  }
 
-    const result = {
-      success: false,
-      files_removed: 0,
-      files_remaining: 0,
-      textarea_cleared: false,
-      textarea_found: false,
-      composer_source: strict ? "strict" : "default",
-    };
+  function _getChipCount() {
+    const adapter = _siteAdapter();
+    if (adapter && typeof adapter.getChipCount === "function") {
+      return adapter.getChipCount();
+    }
+    return document.querySelectorAll(".ds-animated-size-item").length;
+  }
 
-    // ---- 1. Clear the textarea ----
-    let ta = null;
-    if (strict && typeof window.__dsx__.resolveTargetComposer === "function") {
-      const resolved = window.__dsx__.resolveTargetComposer({
-        strict_composer: true,
-      });
-      ta = resolved.el || null;
-      result.composer_source = resolved.source || "strict-no-match";
-    } else {
-      ta = document.querySelector("textarea");
+  function _readEditorValue(el) {
+    if (!el) return "";
+    if (typeof el.value === "string") return el.value;
+    return el.textContent || "";
+  }
+
+  function _clearEditor(el) {
+    if (!el) return false;
+    const adapter = _siteAdapter();
+    if (adapter && typeof adapter.setComposerValue === "function") {
+      const ok = adapter.setComposerValue(el, "");
+      if (ok && _readEditorValue(el).trim() === "") return true;
     }
 
-    if (ta) {
-      result.textarea_found = true;
-      ta.focus();
+    el.focus();
+    if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
       try {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")
-          .set.call(ta, "");
-        ta.dispatchEvent(new InputEvent("input", {
+        const proto = el instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype;
+        const desc = Object.getOwnPropertyDescriptor(proto, "value");
+        if (desc && desc.set) {
+          desc.set.call(el, "");
+        } else {
+          el.value = "";
+        }
+        el.dispatchEvent(new InputEvent("input", {
           bubbles: true, cancelable: true,
           inputType: "deleteContentBackward",
         }));
-        ta.dispatchEvent(new Event("change", { bubbles: true }));
-        result.textarea_cleared = (ta.value === "");
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+        return el.value === "";
       } catch (e) {
         console.warn("[deeppeek:clear] textarea clear failed:", e);
+        return false;
       }
     }
 
-    // ---- 2. Remove file chips by invoking React's onClick ----
+    if (el.isContentEditable) {
+      try {
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+        document.execCommand("delete", false, null);
+        if ((el.textContent || "").trim() !== "") {
+          el.textContent = "";
+        }
+        el.dispatchEvent(new InputEvent("input", {
+          bubbles: true, cancelable: true,
+          inputType: "deleteContentBackward",
+        }));
+        return (el.textContent || "").trim() === "";
+      } catch (e) {
+        console.warn("[deeppeek:clear] contenteditable clear failed:", e);
+        return false;
+      }
+    }
+
+    return false;
+  }
+
+  async function _clearGeminiChips(result) {
+    const scope = document.querySelector(
+      "input-area-v2, .input-area, fieldset.input-area-fieldset") || document;
+    let guard = 0;
+    while (guard++ < 50) {
+      const countBefore = _getChipCount();
+      if (countBefore === 0) break;
+
+      const removeBtn = scope.querySelector(
+        'button[aria-label*="remove" i], button[aria-label*="delete" i], ' +
+        'button[aria-label*="close" i], [role="button"][aria-label*="remove" i], ' +
+        '[role="button"][aria-label*="delete" i]');
+      if (!removeBtn) break;
+
+      try {
+        removeBtn.click();
+        result.files_removed++;
+      } catch (e) {
+        console.warn("[deeppeek:clear] Gemini chip remove click failed:", e);
+        break;
+      }
+      await new Promise(r => setTimeout(r, 50));
+      if (_getChipCount() >= countBefore) break;
+    }
+  }
+
+  async function _clearDeepSeekChips(result) {
     let guard = 0;
     while (guard++ < 50) {
       const chip = document.querySelector(".ds-animated-size-item");
@@ -122,9 +151,48 @@
       // Yield one event-loop tick so React can flush the removal.
       await new Promise(r => setTimeout(r, 0));
     }
+  }
 
-    result.files_remaining =
-      document.querySelectorAll(".ds-animated-size-item").length;
+  async function doClear(opts) {
+    const strict = !!(opts && opts.strict_composer);
+    const adapter = _siteAdapter();
+    const isGemini = adapter ? adapter.id === "gemini"
+      : (typeof location !== "undefined" && location.hostname.includes("gemini.google.com"));
+
+    const result = {
+      success: false,
+      files_removed: 0,
+      files_remaining: 0,
+      textarea_cleared: false,
+      textarea_found: false,
+      composer_source: strict ? "strict" : "default",
+    };
+
+    // ---- 1. Clear the composer / textarea ----
+    let ta = null;
+    if (typeof window.__dsx__.resolveTargetComposer === "function") {
+      const resolved = window.__dsx__.resolveTargetComposer({
+        strict_composer: strict,
+      });
+      ta = resolved.el || null;
+      result.composer_source = resolved.source || (strict ? "strict-no-match" : "default");
+    } else {
+      ta = document.querySelector("textarea, [contenteditable='true'][role='textbox']");
+    }
+
+    if (ta) {
+      result.textarea_found = true;
+      result.textarea_cleared = _clearEditor(ta);
+    }
+
+    // ---- 2. Remove file chips ----
+    if (isGemini) {
+      await _clearGeminiChips(result);
+    } else {
+      await _clearDeepSeekChips(result);
+    }
+
+    result.files_remaining = _getChipCount();
     result.success = result.files_remaining === 0
       && (result.textarea_cleared || !result.textarea_found);
     return result;

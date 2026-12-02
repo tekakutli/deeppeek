@@ -1,21 +1,6 @@
 // =====================================================================
 // injected-composer.js — typing + Enter (STABILITY TIER 2)
 // =====================================================================
-//
-// ADAPTIVE ENTER (2026-11-15, fourth iteration)
-// =============================================
-// With `waitComposerReady` (attach) guaranteeing the button is
-// enabled before enter fires, enter's precheck usually returns in
-// 0ms.  The retry loop is preserved as a safety net for races.
-//
-// Precheck: `waitComposerReady` with `floor_ms: 0` returns as soon
-// as the button is enabled or found-not-present.  If it times out,
-// we proceed anyway (button detection could be a decoy at that
-// moment) and rely on retries.
-//
-// Fallback: if all Enter attempts fail, click the send button
-// directly.  With the multi-candidate `findSendButton`, this now
-// works reliably.
 (function () {
   "use strict";
   if (!window.__dsx__) window.__dsx__ = {};
@@ -23,13 +8,13 @@
     window.__dsx__.state = { boundComposer: null };
   }
 
-  const STRICT_SELECTORS = [
+  const FALLBACK_STRICT_SELECTORS = [
     'textarea[placeholder*="Message DeepSeek"]',
     'textarea[data-testid="chat-input"]',
     '#chat-input',
   ];
 
-  const COMPOSER_STRATEGIES = [
+  const FALLBACK_COMPOSER_STRATEGIES = [
     'textarea[placeholder*="Message DeepSeek"]',
     'textarea[data-testid="chat-input"]',
     '#chat-input',
@@ -47,6 +32,27 @@
   const SEND_READY_PRECHECK_MS = 1500;
   const SEND_READY_PRECHECK_POLL_MS = 100;
 
+  function _siteAdapter() {
+    if (typeof window.__dsx__.getSiteAdapter === "function") {
+      return window.__dsx__.getSiteAdapter();
+    }
+    return null;
+  }
+
+  function _strictSelectors() {
+    const adapter = _siteAdapter();
+    return (adapter && Array.isArray(adapter.strictComposerSelectors))
+      ? adapter.strictComposerSelectors
+      : FALLBACK_STRICT_SELECTORS;
+  }
+
+  function _composerStrategies() {
+    const adapter = _siteAdapter();
+    return (adapter && Array.isArray(adapter.composerStrategies))
+      ? adapter.composerStrategies
+      : FALLBACK_COMPOSER_STRATEGIES;
+  }
+
   function _isEditable(el) {
     if (typeof window.__dsx__._isEditable === "function") {
       return window.__dsx__._isEditable(el);
@@ -54,8 +60,7 @@
     if (!el) return false;
     if (el.isContentEditable) return true;
     const tag = (el.tagName || "").toLowerCase();
-    if (tag === "textarea") return true;
-    return false;
+    return tag === "textarea";
   }
 
   function _isVisible(el) {
@@ -98,7 +103,7 @@
   function _strategyMatches() {
     const out = [];
     const seen = new Set();
-    for (const sel of COMPOSER_STRATEGIES) {
+    for (const sel of _composerStrategies()) {
       for (const el of document.querySelectorAll(sel)) {
         if (seen.has(el)) continue;
         if (_isEditable(el) && _isVisible(el)) {
@@ -113,7 +118,7 @@
   function _strictMatches() {
     const out = [];
     const seen = new Set();
-    for (const sel of STRICT_SELECTORS) {
+    for (const sel of _strictSelectors()) {
       for (const el of document.querySelectorAll(sel)) {
         if (seen.has(el)) continue;
         if (_isEditable(el) && _isVisible(el)) {
@@ -134,7 +139,6 @@
     return false;
   }
 
-  // Delegate to shared helper.
   function findSendButton(composerEl) {
     if (typeof window.__dsx__.findSendButton === "function") {
       return window.__dsx__.findSendButton(composerEl);
@@ -218,6 +222,10 @@
   }
 
   function setComposerValue(el, text) {
+    const adapter = _siteAdapter();
+    if (adapter && typeof adapter.setComposerValue === "function") {
+      return adapter.setComposerValue(el, text);
+    }
     if (el instanceof HTMLTextAreaElement
         || el instanceof HTMLInputElement) {
       el.focus();
@@ -262,6 +270,10 @@
 
   function _countMessages() {
     try {
+      const adapter = _siteAdapter();
+      if (adapter && typeof adapter.countMessages === "function") {
+        return adapter.countMessages();
+      }
       return document.querySelectorAll(".ds-message").length;
     } catch (_) {
       return 0;
@@ -320,6 +332,7 @@
   async function bindComposer() {
     const deadline = Date.now() + 5000;
     let attempts = 0;
+    const selectors = _strictSelectors();
     while (Date.now() < deadline) {
       attempts++;
       const found = findComposer({ strict_composer: true });
@@ -341,7 +354,7 @@
     return {
       success: false,
       reason: `strict composer not found after 5s (${attempts} attempts)`,
-      tried_selectors: STRICT_SELECTORS,
+      tried_selectors: selectors,
       attempts,
     };
   }
@@ -358,8 +371,10 @@
     const present = !!ta && ta.isConnected;
     let chipCount = 0;
     try {
-      chipCount = document.querySelectorAll(
-        ".ds-animated-size-item").length;
+      const adapter = _siteAdapter();
+      chipCount = adapter && typeof adapter.getChipCount === "function"
+        ? adapter.getChipCount()
+        : document.querySelectorAll(".ds-animated-size-item").length;
     } catch (_) {}
 
     let sendBtnPresent = false;
@@ -464,7 +479,7 @@
       react_accepted,
       reason: react_accepted
         ? undefined
-        : "React state did not accept the value",
+        : "Composer state did not accept the value",
     };
   }
 
@@ -529,7 +544,6 @@
       };
     }
 
-    // ---- precheck: is the composer ready right now? ----
     let precheck = { ready: false, waited_ms: 0 };
     if (typeof window.__dsx__.waitComposerReady === "function") {
       try {
@@ -549,7 +563,6 @@
         };
       } catch (_) {}
     } else {
-      // Fallback for older page-world
       const btn = findSendButton(el);
       precheck = {
         ready: _isSendEnabled(btn),
@@ -654,7 +667,6 @@
       }
     }
 
-    // ---- Send-button click fallback ----
     const sendBtn = findSendButton(el);
     if (sendBtn && _isSendEnabled(sendBtn)) {
       console.log(
@@ -681,7 +693,6 @@
       }
     }
 
-    // ---- Final patient wait ----
     await new Promise(r => setTimeout(r, ENTER_AFTER_LOOP_WAIT_MS));
     const finalCheck = _checkSuccess();
     if (finalCheck.success) {

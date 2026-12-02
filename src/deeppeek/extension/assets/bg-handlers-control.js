@@ -9,7 +9,7 @@
 // `createTabWithContainer`.
 //
 // `open-tab` also honours `reuse: "if_exists"` (2026-11-23).  When
-// set, an existing DeepSeek tab in the requested container is
+// set, an existing matching site tab in the requested container is
 // activated and reused instead of opening a new one; zero matches
 // fall through to create, and multiple matches are an explicit
 // error so the caller can disambiguate.  See the module header of
@@ -48,7 +48,7 @@ async function handleRequestStatus(data, port) {
 
 async function handleOpenTab(data, port) {
   const batchId = data.batch_id;
-  const url = data.url || "https://chat.deepseek.com/";
+  const url = resolveSiteUrl(data.site, data.url);
   const containerName = data.container || null;
   const containerId = data.container_id || null;
   const reuse = data.reuse || null;

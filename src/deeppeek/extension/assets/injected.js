@@ -1,36 +1,10 @@
 // =====================================================================
 // injected.js — page-world bootstrap (STABILITY TIER 1)
 // =====================================================================
-//
-// SEND BUTTON DETECTION (2026-11-15, final)
-// =========================================
-// The Send button is `<div role="button" class="ds-button
-// ds-button--primary ds-button--filled ds-button--circle
-// ds-button--m ds-button--icon-relative-m [ds-button--disabled]">`
-// with NO accessible label.  Disabled state adds `.ds-button--disabled`;
-// enabled state adds `tabindex="0"`.
-//
-// Problem: the DEACTIVATED-state DOM contains MULTIPLE elements
-// matching the button selector (user reported two).  A single-match
-// find can land on a permanently-disabled decoy and hang.
-//
-// Solution: check ALL candidates.  `isAnySendButtonEnabled` returns
-// true if any candidate is enabled.  `findSendButton` prefers the
-// enabled candidate, then the first by proximity to the composer.
-//
-// `waitComposerReady` returns on the FIRST of three signals:
-//   (a) Any send button candidate is enabled  ← fast path
-//   (b) No button candidate exists at all     ← fallback for other
-//       providers or transient DOM state
-//   (c) Extended grace elapsed                ← last-resort floor
-//
-// Total worst case is bounded by --upload-timeout (default 30s), but
-// typical return is 200–800ms (button-enabled at real upload
-// completion) or ~3.5s (extended grace when button detection is
-// dead but chip+floor still lets us proceed).
 (function () {
   "use strict";
   if (!window.__dsx__) window.__dsx__ = {};
+  if (!window.__dsx__.sites) window.__dsx__.sites = {};
 
   if (!window.__dsx__.state) {
     window.__dsx__.state = { boundComposer: null };
@@ -42,7 +16,18 @@
     titleSelector: ".afa34042.e37a04e4.e0a1edb7",
   };
 
-  // ---- shared el predicates (used by send-button code below) ----
+  function getSiteName() {
+    const host = (window.location && window.location.hostname) || "";
+    if (host.includes("gemini.google.com")) return "gemini";
+    return "deepseek";
+  }
+
+  function getSiteAdapter() {
+    const name = getSiteName();
+    return window.__dsx__.sites[name] || window.__dsx__.sites.deepseek || null;
+  }
+
+  // ---- shared el predicates ----
   function _isEditable(el) {
     if (!el) return false;
     if (el.isContentEditable) return true;
@@ -66,6 +51,8 @@
     return r.width >= 5 && r.height >= 5;
   }
 
+  window.__dsx__.getSiteName = getSiteName;
+  window.__dsx__.getSiteAdapter = getSiteAdapter;
   window.__dsx__._isEditable = _isEditable;
   window.__dsx__._isVisible = _isVisible;
 
@@ -79,6 +66,10 @@
   };
 
   window.__dsx__.getSessionIdFromURL = function () {
+    const adapter = getSiteAdapter();
+    if (adapter && typeof adapter.getSessionIdFromURL === "function") {
+      return adapter.getSessionIdFromURL();
+    }
     const m = window.location.href.match(/\/s\/([0-9a-f-]{20,})/i);
     return m ? m[1] : null;
   };
@@ -101,6 +92,7 @@
       const testid = (btn.getAttribute("data-testid") || "")
         .toLowerCase().trim();
       if (label === "stop" || label === "stop generating"
+          || label === "stop response"
           || label === "停止" || label === "停止生成"
           || text === "stop" || text === "停止"
           || testid === "stop" || testid === "stop-button"
@@ -109,15 +101,17 @@
     return false;
   };
 
-  // ---- send button (DeepSeek-specific) ----
+  // ---- send button (delegates to active site adapter) ----
   const _DS_SEND_BUTTON_SEL =
     'div[role="button"].ds-button--primary.ds-button--circle' +
     '.ds-button--icon-relative-m';
 
   function _allSendButtonCandidates(composerEl) {
+    const adapter = getSiteAdapter();
+    if (adapter && typeof adapter.allSendButtonCandidates === "function") {
+      return adapter.allSendButtonCandidates(composerEl);
+    }
     const seen = new Set();
-
-    // Composer-scoped walk first — usually the right neighborhood.
     if (composerEl && composerEl.parentElement) {
       let el = composerEl.parentElement;
       for (let i = 0; i < 15 && el; i++) {
@@ -129,19 +123,20 @@
         el = el.parentElement;
       }
     }
-
-    // Fall back to page-wide if composer-scoped walk found nothing.
     if (seen.size === 0) {
       for (const b of document.querySelectorAll(_DS_SEND_BUTTON_SEL)) {
         seen.add(b);
       }
     }
-
     return [...seen].filter(_isVisible);
   }
 
   function isSendButtonEnabled(btn) {
     if (!btn) return false;
+    const adapter = getSiteAdapter();
+    if (adapter && typeof adapter.isSendButtonEnabled === "function") {
+      return adapter.isSendButtonEnabled(btn);
+    }
     if (btn.classList.contains("ds-button--disabled")) return false;
     if (btn.getAttribute("aria-disabled") === "true") return false;
     if (btn.hasAttribute("disabled")) return false;
@@ -162,18 +157,20 @@
     return candidates[0] || null;
   }
 
+  function _currentChipCount() {
+    const adapter = getSiteAdapter();
+    if (adapter && typeof adapter.getChipCount === "function") {
+      return adapter.getChipCount();
+    }
+    try {
+      return document.querySelectorAll(".ds-animated-size-item").length;
+    } catch (_) {
+      return 0;
+    }
+  }
+
   // -------------------------------------------------------------------
   // waitComposerReady — return as soon as ANY readiness signal fires.
-  //
-  // Signals (evaluated every poll_ms):
-  //   1. any send-button candidate enabled → "button" (fast path)
-  //   2. no button candidates exist AND past floor → "floor-no-button"
-  //   3. button candidates exist but none enabled AND past extended
-  //      grace → "extended-floor" (give up on button detection)
-  //
-  // The chip check requires at least one chip present when
-  // `require_chip` is true (default).  Prevents false-positive
-  // return on the text-only case.
   // -------------------------------------------------------------------
   async function waitComposerReady(opts) {
     const timeoutMs = Number(opts && opts.timeout_ms) || 8000;
@@ -193,11 +190,7 @@
       const btnPresent = candidates.length > 0;
       const anyEnabled = candidates.some(isSendButtonEnabled);
 
-      let chipCount = 0;
-      try {
-        chipCount = document.querySelectorAll(
-          ".ds-animated-size-item").length;
-      } catch (_) {}
+      const chipCount = _currentChipCount();
       const chipOk = !requireChip || chipCount > 0;
 
       const pastFloor = elapsed >= floorMs;
@@ -254,13 +247,13 @@
       success: false,
       waited_ms: Date.now() - startedAt,
       reason: `composer not ready within ${timeoutMs}ms`,
-      chips: document.querySelectorAll('.ds-animated-size-item').length,
+      chips: _currentChipCount(),
       button_present: candidates.length > 0,
       n_candidates: candidates.length,
     };
   }
 
-  // ---- chip-based wait (legacy fallback for non-DeepSeek) ----
+  // ---- chip-based wait (legacy fallback) ----
   function _describeChip(chip) {
     const classList = [...chip.classList];
     const loadingClass = classList.find(c =>
