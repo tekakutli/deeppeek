@@ -1,37 +1,22 @@
-"""llm_scripts.translate_or_fix_clipboard — normalise a selection to
-clean English and paste the result to the system clipboard.
-
-Two cases, one prompt:
-
-  · selection is not English  → translate to fluent English
-  · selection is already English → correct grammar / spelling / punctuation
-
-Formatting (line breaks, lists), code, URLs, file paths and proper
-nouns are preserved verbatim.  After the LLM replies, `on_response`
-copies the full reply to the clipboard using the same backends and
-the same wl-copy dance as `retrieve_paths_clipboard` — the clipboard
-plumbing is imported, not re-implemented, so both scripts stay in
-lockstep.
-
-Like `retrieve_paths_clipboard`, `ctx` is ignored so the native-host
-path (extension right-click) and `deeppeek editor --script
-translate_or_fix_clipboard --file <tmp>` produce identical results.
+"""llm_scripts.translate_or_fix_clipboard — normalize text to fluent English
+or fix grammar/spelling, delivering via Emacs -> GTK popup -> /tmp file.
 """
+from __future__ import annotations
+
 NAME = "translate_or_fix_clipboard"
-DESCRIPTION = "Translate to English, or fix grammar if already English; copied to the clipboard"
+DESCRIPTION = "Translate to English or fix grammar via Emacs -> GTK popup -> /tmp file"
 
-# Clipboard plumbing lives in retrieve_paths_clipboard; import it so
-# both scripts pick up fixes together.  Relative import is what
-# llm_scripts.load_script uses; the absolute fallback covers a
-# standalone-import context (e.g. ad-hoc `python -c` testing).
+# ---- behavior toggles --------------------------------------------
+OPEN_IN_EMACS = True
+SHOW_GTK_POPUP = True
+SAVE_TO_TMP_FILE = True
+TMP_OUTPUT_PATH = "/tmp/translate_or_fix.txt"
+COPY_TO_CLIPBOARD = False
+
 try:
-    from .retrieve_paths_clipboard import _copy_to_clipboard
-except ImportError:  # pragma: no cover — direct script import
-    from deeppeek.llm_scripts.retrieve_paths_clipboard import (
-        _copy_to_clipboard,
-    )
-
-# ---- prompt -------------------------------------------------------
+    from ._result_sink import deliver_result as _deliver_result
+except ImportError:  # pragma: no cover
+    from deeppeek.llm_scripts._result_sink import deliver_result as _deliver_result
 
 _INSTRUCTION = (
     "You will receive a block of text between sentinels.\n"
@@ -64,21 +49,17 @@ def build_prompt(input_text, ctx):
     )
 
 
-# ---- clipboard side effect ---------------------------------------
-
 def on_response(response, ctx):
-    if response:
-        tool, err = _copy_to_clipboard(response)
-        if tool:
-            print(f"  [translate_or_fix_clipboard] copied "
-                  f"{len(response):,} chars to clipboard via {tool}",
-                  file=_sys_stderr())
-        else:
-            print(f"  [translate_or_fix_clipboard] clipboard copy "
-                  f"failed: {err}", file=_sys_stderr())
-    return response
-
-
-def _sys_stderr():
-    import sys
-    return sys.stderr
+    if not response:
+        return response
+    return _deliver_result(
+        tag=NAME,
+        title="English / Fix",
+        text=response,
+        meta=f"Script: {NAME}",
+        use_emacs=OPEN_IN_EMACS,
+        use_gtk_popup=SHOW_GTK_POPUP,
+        save_to_tmp_file=SAVE_TO_TMP_FILE,
+        tmp_file_path=TMP_OUTPUT_PATH,
+        copy_to_clipboard_enabled=COPY_TO_CLIPBOARD,
+    )

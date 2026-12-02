@@ -4,12 +4,26 @@
 
 const CONTEXT_MENU_IMAGE_ACTIONS = {
   "caption_image": {
-    title: "Caption image → Emacs",
+    title: "Caption image",
     nativeScript: "caption_image",
     contexts: ["image"],
     defaultPrompt: "",
     questionPrompts: [],
   },
+  "caption_and_translate_image": {
+    title: "Caption + translate",
+    nativeScript: "caption_and_translate_image",
+    contexts: ["image"],
+    defaultPrompt: "",
+    questionPrompts: [],
+  },
+  "translate": {
+      title: "Translate",
+      nativeScript: "translate",
+      contexts: ["image"],
+      defaultPrompt: "",
+      questionPrompts: [],
+    },
 };
 
 function _guessDownloadFilename(imageUrl) {

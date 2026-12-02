@@ -1,35 +1,22 @@
-"""llm_scripts.summarize_to_pastebin — summarise a selection and
-append the result to /tmp/pastebin.txt.
-
-Same shape as `translate_or_fix_clipboard` and
-`retrieve_paths_clipboard`:
-
-  · one prompt, one `on_response`
-  · `ctx` is ignored so the native-host path (extension
-    right-click) and `deeppeek editor --script
-    summarize_to_pastebin --file <tmp>` produce identical results.
-
-Sink mirrors `retrieve_paths_clipboard`'s pastebin branch exactly:
-every reply is appended to `/tmp/pastebin.txt` as
-`[HH:MM]\n{text}\n\n`, so entries from both scripts interleave in
-one running log.  No clipboard sink — the pastebin IS the output
-for this script.
-
-The pastebin path is a source-level constant so the behaviour of
-a given build is visible by reading the file (same convention as
-`retrieve_paths_clipboard`).
+"""llm_scripts.summarize_to_pastebin — summarize text and deliver via
+Emacs -> GTK popup -> /tmp file.
 """
+from __future__ import annotations
+
 NAME = "summarize_to_pastebin"
-DESCRIPTION = "Summarize the text; appended to /tmp/pastebin.txt"
+DESCRIPTION = "Summarize the text via Emacs -> GTK popup -> /tmp file"
 
-import sys
-from datetime import datetime
+# ---- behavior toggles --------------------------------------------
+OPEN_IN_EMACS = True
+SHOW_GTK_POPUP = True
+SAVE_TO_TMP_FILE = True
+TMP_OUTPUT_PATH = "/tmp/pastebin.txt"
+COPY_TO_CLIPBOARD = False
 
-
-PASTEBIN_PATH = "/tmp/pastebin.txt"
-
-
-# ---- prompt -------------------------------------------------------
+try:
+    from ._result_sink import deliver_result as _deliver_result
+except ImportError:  # pragma: no cover
+    from deeppeek.llm_scripts._result_sink import deliver_result as _deliver_result
 
 _INSTRUCTION = (
     "You will receive a block of text between sentinels.\n"
@@ -64,37 +51,17 @@ def build_prompt(input_text, ctx):
     )
 
 
-# ---- pastebin sink ----------------------------------------------
-
-def _append_to_pastebin(text):
-    """Append `text` to PASTEBIN_PATH, prefixed with an [HH:MM]
-    timestamp, with a blank line separating entries.  Returns
-    (path, error).  path is None on failure.
-
-    Same record shape as `retrieve_paths_clipboard._append_to_pastebin`
-    — both scripts write `[HH:MM]\\n{text}\\n\\n` so entries from
-    either one interleave in a single running log.
-    """
-    stamp = datetime.now().strftime("%H:%M")
-    entry = f"[{stamp}]\n{text}\n\n"
-    try:
-        with open(PASTEBIN_PATH, "a", encoding="utf-8") as f:
-            f.write(entry)
-        return PASTEBIN_PATH, None
-    except OSError as e:
-        return None, f"cannot append to {PASTEBIN_PATH}: {e}"
-
-
-# ---- on_response --------------------------------------------------
-
 def on_response(response, ctx):
-    if response:
-        path, err = _append_to_pastebin(response)
-        if path:
-            print(f"  [summarize_to_pastebin] appended "
-                  f"{len(response):,} chars to {path}",
-                  file=sys.stderr)
-        else:
-            print(f"  [summarize_to_pastebin] pastebin append "
-                  f"failed: {err}", file=sys.stderr)
-    return response
+    if not response:
+        return response
+    return _deliver_result(
+        tag=NAME,
+        title="Summary",
+        text=response,
+        meta=f"Script: {NAME}",
+        use_emacs=OPEN_IN_EMACS,
+        use_gtk_popup=SHOW_GTK_POPUP,
+        save_to_tmp_file=SAVE_TO_TMP_FILE,
+        tmp_file_path=TMP_OUTPUT_PATH,
+        copy_to_clipboard_enabled=COPY_TO_CLIPBOARD,
+    )
