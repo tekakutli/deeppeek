@@ -9,14 +9,17 @@ import sys
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
-_CANDIDATE_BRIDGES = [
-    _HERE / "caption_bridge.py",
-    _HERE / ".." / "caption_bridge.py",
-    Path(
-        "/home/tekakutli/files/org/dotfiles/input_controller/krita_plugin/"
-        "kritomatic/kritomatic_xremap/scripts/caption_bridge.py"
-    ),
-]
+
+
+def _load_caption_common():
+    common_path = _HERE / "_caption_common.py"
+    spec = importlib.util.spec_from_file_location("deeppeek_caption_common", str(common_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load _caption_common from {common_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules.setdefault(spec.name, mod)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _load_module_from_candidates(module_name: str, candidates: list[Path], error_msg: str):
@@ -30,17 +33,6 @@ def _load_module_from_candidates(module_name: str, candidates: list[Path], error
                 spec.loader.exec_module(mod)
                 return mod
     raise FileNotFoundError(error_msg)
-
-
-def _load_bridge():
-    env_path = os.environ.get("DEEPPEEK_CAPTION_BRIDGE")
-    candidates = [Path(os.path.expanduser(env_path))] if env_path else []
-    candidates.extend(_CANDIDATE_BRIDGES)
-    return _load_module_from_candidates(
-        "caption_bridge_shared",
-        candidates,
-        "Could not locate caption_bridge.py",
-    )
 
 
 def _load_prompt_ui(bridge_path: Path):
@@ -65,8 +57,9 @@ def _load_server_module(bridge):
 
 
 def prompt_for_caption_options(image_label: str = "Image") -> dict | None:
-    bridge = _load_bridge()
-    bridge_file = Path(getattr(bridge, "__file__", _CANDIDATE_BRIDGES[-1])).resolve()
+    common = _load_caption_common()
+    bridge = common.load_bridge()
+    bridge_file = Path(getattr(bridge, "__file__", common.BRIDGE_PATH)).resolve()
     ui_mod = _load_prompt_ui(bridge_file)
     server_mod = _load_server_module(bridge)
 

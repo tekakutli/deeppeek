@@ -5,6 +5,10 @@ being run is imported.  Full-parser construction (which imports every
 command module) is reserved for `--help`, `--version`, and
 unknown-subcommand error paths.
 
+Subcommands are discovered dynamically from `commands/*.py` (skipping
+files starting with `_`), keeping lazy loading intact while avoiding
+manual registration in `cli.py` for every new command.
+
 Script discovery is deferred: parser construction never triggers
 `llm_scripts` discovery.  Discovery runs only when the user actually
 names a script via `--script <NAME>` on the `editor` subcommand.
@@ -14,35 +18,36 @@ holds unrelated .py files that aren't LLM scripts.
 import argparse
 import importlib
 import sys
+from pathlib import Path
 
 from . import __version__
 
-
-_SUBCOMMAND_MODULES = {
-    "conversation": "conversation",
-    "pipe":         "pipe",
-    "type":         "type",
-    "enter":        "enter",
-    "hijack":       "hijack",
-    "hijack_turn":  "hijack_turn",
-    "prompt":       "prompt",
-    "extension":    "extension",
-    "diagnose":     "diagnose",
-    "test":         "test",
-    "scripts":      "scripts",
-    "daemon":       "daemon",
-    "paths":        "paths",
-    "answer":       "answer",
-    "editor":       "editor",
-    "apply_todo":   "apply_todo",
-}
+_COMMANDS_DIR = Path(__file__).resolve().parent / "commands"
+_COMMAND_OVERRIDES: dict[str, str] = {}
 
 
-def _load_command(name: str):
-    if name not in _SUBCOMMAND_MODULES:
+def _discover_subcommand_modules() -> dict[str, str]:
+    """Return `{cli_command_name: module_stem}` for public `commands/*.py`."""
+    discovered: dict[str, str] = {}
+    if _COMMANDS_DIR.is_dir():
+        for entry in sorted(_COMMANDS_DIR.iterdir()):
+            if not entry.is_file() or entry.suffix != ".py":
+                continue
+            stem = entry.stem
+            if stem.startswith("_"):
+                continue
+            cmd_name = stem.replace("_", "-")
+            discovered[cmd_name] = stem
+    discovered.update(_COMMAND_OVERRIDES)
+    return discovered
+
+
+def _load_command(name: str, modules: dict[str, str] | None = None):
+    subcommands = _discover_subcommand_modules() if modules is None else modules
+    if name not in subcommands:
         raise KeyError(f"unknown subcommand: {name!r}")
     return importlib.import_module(
-        f".commands.{_SUBCOMMAND_MODULES[name]}",
+        f".commands.{subcommands[name]}",
         package=__package__,
     )
 
@@ -60,7 +65,7 @@ def _new_root_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _build_full_parser() -> argparse.ArgumentParser:
+def _build_full_parser(modules: dict[str, str] | None = None) -> argparse.ArgumentParser:
     """Full parser — imports every command module.
 
     Only used for --help, --version, and unknown-subcommand error
@@ -72,10 +77,11 @@ def _build_full_parser() -> argparse.ArgumentParser:
     `editor --script <NAME>`, `_build_targeted_parser` re-registers
     `editor` with the real peeked name and discovery happens there.
     """
+    subcommands = _discover_subcommand_modules() if modules is None else modules
     p = _new_root_parser()
     sub = p.add_subparsers(dest="command", required=True)
-    for name in _SUBCOMMAND_MODULES:
-        mod = _load_command(name)
+    for name in subcommands:
+        mod = _load_command(name, subcommands)
         if name == "editor":
             mod.register(sub, script_name=None)
         else:
@@ -83,7 +89,11 @@ def _build_full_parser() -> argparse.ArgumentParser:
     return p
 
 
-def _build_targeted_parser(command: str, argv=None) -> argparse.ArgumentParser:
+def _build_targeted_parser(
+    command: str,
+    argv=None,
+    modules: dict[str, str] | None = None,
+) -> argparse.ArgumentParser:
     """Parser registering only `command`'s subparser.
 
     For `editor`, the parser is built with the `--script` value
@@ -97,9 +107,10 @@ def _build_targeted_parser(command: str, argv=None) -> argparse.ArgumentParser:
     `"passthrough"` inside the editor subparser, so the runtime
     behaviour is unchanged.
     """
+    subcommands = _discover_subcommand_modules() if modules is None else modules
     p = _new_root_parser()
     sub = p.add_subparsers(dest="command", required=True)
-    mod = _load_command(command)
+    mod = _load_command(command, subcommands)
     if command == "editor":
         script_name = _peek_flag_value(argv or [], "--script", None)
         mod.register(sub, script_name=script_name)
@@ -170,16 +181,17 @@ def main(argv=None) -> int:
         scripts_cmd = _load_command("scripts")
         return scripts_cmd.dispatch(argv[i + 1:], verbose=verbose)
 
+    subcommands = _discover_subcommand_modules()
     subcmd = _peek_subcommand(argv)
 
-    if subcmd is not None and subcmd in _SUBCOMMAND_MODULES:
-        parser = _build_targeted_parser(subcmd, argv)
+    if subcmd is not None and subcmd in subcommands:
+        parser = _build_targeted_parser(subcmd, argv, subcommands)
     else:
-        parser = _build_full_parser()
+        parser = _build_full_parser(subcommands)
 
     args = parser.parse_args(argv)
     try:
-        return _load_command(args.command).run(args)
+        return _load_command(args.command, subcommands).run(args)
     except KeyboardInterrupt:
         print("\nCancelled.", file=sys.stderr)
         return 1
