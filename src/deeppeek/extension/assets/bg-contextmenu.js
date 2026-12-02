@@ -3,9 +3,9 @@
 // =====================================================================
 //
 // Single execution path: the native messaging host.  The extension
-// sends {action, text, llm} to the `deeppeek_llm` host (see
-// native/host.py), which imports the real llm_scripts/<name>.py and
-// runs the exact same pipeline as
+// sends {action, text, llm} (plus optional image/caption fields) to
+// the `deeppeek_llm` host (see native/host.py), which imports the real
+// llm_scripts/<name>.py and runs the exact same pipeline as
 //
 //     deeppeek editor --script <name> --file <tmp>
 //
@@ -17,7 +17,7 @@
 // on_response does — copy to clipboard, append to a file, POST to a
 // URL, chain another llm_scripts.run_script — is what happens.  The
 // extension does not touch the clipboard, write files, or emit HTTP
-// requests; its only job is to deliver the selection and surface
+// requests; its only job is to deliver the selection/image and surface
 // success/failure in a toast.
 //
 // This means the sink behaviour is entirely a property of the Python
@@ -48,21 +48,36 @@
 // it: build_prompt defines the prompt, on_response defines the side
 // effect (clipboard, file, HTTP, chained run_script, …).
 
+// =====================================================================
+// bg-contextmenu.js — right-click → DeepSeek submenu
+// =====================================================================
+
 // ---- action registry ---------------------------------------------
+
+const _IMAGE_ACTIONS =
+  typeof CONTEXT_MENU_IMAGE_ACTIONS !== "undefined" &&
+  CONTEXT_MENU_IMAGE_ACTIONS &&
+  typeof CONTEXT_MENU_IMAGE_ACTIONS === "object"
+    ? CONTEXT_MENU_IMAGE_ACTIONS
+    : {};
 
 const CONTEXT_MENU_ACTIONS = {
   "retrieve_paths_clipboard": {
     title: "Retrieve paths",
     nativeScript: "retrieve_paths_clipboard",
+    contexts: ["selection"],
   },
   "translate_or_fix_clipboard": {
     title: "Translate / fix English",
     nativeScript: "translate_or_fix_clipboard",
+    contexts: ["selection"],
   },
   "summarize_to_pastebin": {
     title: "Summarize",
     nativeScript: "summarize_to_pastebin",
+    contexts: ["selection"],
   },
+  ..._IMAGE_ACTIONS,
 };
 
 // ---- context menu registration -----------------------------------
@@ -74,10 +89,17 @@ async function _buildContextMenus() {
     console.warn("[DSX:ctx] menus.removeAll threw (ignored):", e);
   }
 
+  const rootContexts = new Set(["selection"]);
+  for (const action of Object.values(CONTEXT_MENU_ACTIONS)) {
+    for (const ctx of action.contexts || ["selection"]) {
+      rootContexts.add(ctx);
+    }
+  }
+
   browser.menus.create({
     id: "deeppeek-root",
     title: "DeepSeek",
-    contexts: ["selection"],
+    contexts: Array.from(rootContexts),
   });
 
   for (const [actionId, action] of Object.entries(CONTEXT_MENU_ACTIONS)) {
@@ -85,7 +107,7 @@ async function _buildContextMenus() {
       id: `deeppeek-${actionId}`,
       parentId: "deeppeek-root",
       title: action.title,
-      contexts: ["selection"],
+      contexts: action.contexts || ["selection"],
     });
   }
 }
@@ -102,8 +124,6 @@ async function _readLlmConfig() {
   const cfg = await browser.storage.local.get([
     "llmUrl", "llmModel", "llmApiKey", "llmTimeoutMs",
   ]);
-  // Send null for unset fields so host.py's defaults kick in
-  // (matching `deeppeek editor --script …` with no flags).
   return {
     url: cfg.llmUrl || null,
     model: cfg.llmModel || null,
@@ -112,22 +132,20 @@ async function _readLlmConfig() {
   };
 }
 
-async function _callNativeHost(scriptName, text) {
+async function _callNativeHost(scriptName, text, extra = {}) {
   const llm = await _readLlmConfig();
   return browser.runtime.sendNativeMessage(NATIVE_HOST_NAME, {
     action: scriptName,
     text,
+    ...extra,
     llm,
   });
 }
 
-// Deliver the selection to the native host and toast the outcome.
-// No sink side effects here: the .py's on_response already decided
-// what to do with the reply.
-async function _tryNativeHost(action, actionId, text, tabId, t0) {
+async function _tryNativeHost(action, actionId, text, tabId, t0, extra = {}) {
   let resp;
   try {
-    resp = await _callNativeHost(action.nativeScript, text);
+    resp = await _callNativeHost(action.nativeScript, text, extra);
   } catch (err) {
     console.error(
       `[DSX:ctx] ${actionId}: native host unavailable:`, err);
@@ -160,7 +178,7 @@ async function _tryNativeHost(action, actionId, text, tabId, t0) {
   }
 }
 
-// ---- toast feedback ---------------------------------------------
+// ---- toast feedback ----------------------------------------------
 
 function _toastInPage(tabId, message, isError) {
   const fn = (msg, err) => {
@@ -220,24 +238,34 @@ browser.menus.onClicked.addListener(async (info, tab) => {
     return;
   }
 
+  const tabId = (tab && tab.id != null) ? tab.id : null;
+  const t0 = Date.now();
+
+  if (info.mediaType === "image" && typeof handleImageContextMenuClick === "function") {
+    await handleImageContextMenuClick(info, tab, action, actionId, t0, {
+      _toastInPage,
+      _tryNativeHost,
+    });
+    return;
+  }
+
   const text = info.selectionText || "";
   if (!text) {
     console.warn(`[DSX:ctx] ${actionId}: empty selection, skipping`);
     return;
   }
 
-  const tabId = (tab && tab.id != null) ? tab.id : null;
-  const t0 = Date.now();
-
   console.log(
     `[DSX:ctx] ${actionId}: start (${text.length} chars, ` +
-    `tab=${tabId ?? "?"})`);
+    `tab=${tabId ?? "?"})`,
+  );
 
   if (tabId != null) {
     _toastInPage(
       tabId,
       `DeepSeek: ${action.title}… (${text.length} chars)`,
-      false);
+      false,
+    );
   }
 
   await _tryNativeHost(action, actionId, text, tabId, t0);

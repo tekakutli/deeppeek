@@ -9,12 +9,24 @@
       "strict_min_version": "115.0"
     }
   },
-  "permissions": ["scripting", "activeTab", "storage", "unlimitedStorage", "contextualIdentities", "cookies", "tabs", "menus", "clipboardWrite", "nativeMessaging"],
+  "permissions": [
+    "scripting",
+    "activeTab",
+    "storage",
+    "unlimitedStorage",
+    "contextualIdentities",
+    "cookies",
+    "tabs",
+    "menus",
+    "clipboardWrite",
+    "nativeMessaging"
+  ],
   "host_permissions": [
     "https://chat.deepseek.com/*",
     "https://chat.qwen.ai/*",
     "https://chat.qwen.com/*",
-    "http://127.0.0.1/*"
+    "http://127.0.0.1/*",
+    "<all_urls>"
   ],
   "background": {
     "scripts": [
@@ -29,6 +41,7 @@
       "bg-watchdog.js",
       "bg-fire.js",
       "bg-tabs.js",
+      "bg-contextmenu-image.js",
       "bg-contextmenu.js",
       "bg-main.js"
     ]

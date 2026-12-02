@@ -1,69 +1,16 @@
-"""Native messaging host for the DSX browser extension.
-
-Speaks Firefox's native-messaging protocol (4-byte LE length prefix,
-then UTF-8 JSON) on stdin/stdout, one request per process launch
-(Firefox's `browser.runtime.sendNativeMessage` spawns a fresh host
-per call — no persistent connection).
-
-Request shape:
-
-    {"action": "<llm_script_name>", "text": "<selection>",
-     "llm": {"url": ..., "model": ..., "apiKey": ..., "timeoutMs": ...}}
-
-    plus the reserved ping request
-    {"action": "__ping__"}
-
-The `llm` field is optional.  Any missing/empty key falls back to
-the module defaults from llm/client.py, so an extension with an
-unconfigured options page behaves exactly like `deeppeek editor
---script <name> --file <tmp>` with no flags.  When the options page
-*is* configured, those values override the defaults per call — the
-same endpoint, model, and timeout the user sees in the options UI.
-
-Response shape:
-
-    {"success": true,
-     "reply":  "<raw LLM output>",
-     "output": "<on_response result, or reply if none>",
-     "script": "<name>"}
-
-    {"success": false, "reason": "<human-readable>", ...}
-
-    On LLM-call failure, `reason` is taken verbatim from
-    `LLMClient.last_error`, so the extension toast explains the
-    actual cause (connection refused, timeout, HTTP 4xx/5xx, SSE
-    error frame) instead of the old catch-all "LLM returned None
-    (see native host stderr)" — which was useless because native-
-    host stderr is invisible to the extension user.
-
-The pipeline run here is identical to `deeppeek editor --script
-<name> --file <tmp>`:
-
-    build_prompt(text, ctx)
-        → LLMClient.call(prompt, max_tokens=2048, temperature=0.2)
-        → on_response(reply, ctx)
-
-The max_tokens/temperature literals below mirror editor.py's
-argparse defaults.  If you change one, change the other.
-
-Caveat: `ctx_from_args` is NOT called here, because there are no
-CLI args to derive a ctx from.  Scripts that rely on flags
-installed by `register_flags`/`ctx_from_args` (e.g. complete_paths's
---paths_absolute) currently only work via `deeppeek editor`, not
-the right-click menu.  Add per-action argument plumbing here if
-that becomes a problem.
-"""
+"""Native messaging host for the DSX browser extension."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import inspect
 import json
+import os
 import struct
 import sys
 import traceback
 from pathlib import Path
 
-
-# ---- protocol ----------------------------------------------------
 
 def _read_message():
     raw = sys.stdin.buffer.read(4)
@@ -83,14 +30,49 @@ def _write_message(obj):
     sys.stdout.buffer.flush()
 
 
-# ---- ctx construction --------------------------------------------
+def _mime_to_ext(mime_type: str | None) -> str:
+    mapping = {
+        "image/jpeg": ".jpg",
+        "image/png": ".png",
+        "image/gif": ".gif",
+        "image/webp": ".webp",
+        "image/bmp": ".bmp",
+    }
+    if not mime_type:
+        return ".img"
+    return mapping.get(mime_type.split(";")[0].strip().lower(), ".img")
 
-def _build_ctx(llm_scripts, script_name, client):
-    """Build a ctx dict the same way editor.py does for a one-shot
-    run.  If llm_scripts.build_ctx isn't importable or its signature
-    drifts, fall back to a plain dict that covers the current
-    llm_scripts.
-    """
+
+def _materialize_image_path(req: dict) -> str | None:
+    existing = req.get("imagePath") or req.get("image_path")
+    if existing:
+        p = Path(os.path.expanduser(str(existing)))
+        if p.is_file():
+            return str(p)
+
+    b64 = req.get("imageBase64") or req.get("image_base64")
+    if not b64:
+        return None
+
+    if "," in b64 and b64.lstrip().startswith("data:"):
+        b64 = b64.split(",", 1)[1]
+
+    raw = base64.b64decode(b64)
+    if not raw:
+        return None
+
+    img_dir = Path("/tmp/deeppeek_native_images")
+    img_dir.mkdir(parents=True, exist_ok=True)
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    ext = _mime_to_ext(req.get("imageMime") or req.get("image_mime"))
+    out_path = img_dir / f"native_{digest}{ext}"
+    out_path.write_bytes(raw)
+    return str(out_path)
+
+
+def _build_ctx(llm_scripts, script_name, client, request=None):
+    req = request or {}
+    image_path = _materialize_image_path(req)
     wants = {
         "script": script_name,
         "model": client.model,
@@ -99,7 +81,12 @@ def _build_ctx(llm_scripts, script_name, client):
         "stage_total": 1,
         "is_first": True,
         "is_last": True,
-        "input_kind": "selection",
+        "input_kind": "image" if req.get("imageUrl") or image_path else "selection",
+        "image_url": req.get("imageUrl"),
+        "page_url": req.get("pageUrl"),
+        "image_path": image_path,
+        "caption_prompt": req.get("captionPrompt"),
+        "caption_question": req.get("captionQuestion"),
         "_llm_client": client,
     }
     try:
@@ -116,21 +103,10 @@ def _build_ctx(llm_scripts, script_name, client):
         return dict(wants)
 
 
-# ---- LLM client from per-request config --------------------------
-
 def _build_client(request):
-    """Build an LLMClient from the extension's per-request config.
-
-    The extension reads llmUrl / llmModel / llmApiKey / llmTimeoutMs
-    from browser.storage.local and passes them in `request.llm`.  Any
-    missing or empty key falls back to the module defaults, so an
-    unconfigured extension behaves exactly like a bare
-    `deeppeek editor --script …`.
-    """
     from deeppeek.llm import LLMClient
 
     cfg = (request or {}).get("llm") or {}
-
     kwargs = {}
 
     url = (cfg.get("url") or "").strip()
@@ -145,8 +121,6 @@ def _build_client(request):
     if api_key:
         kwargs["api_key"] = api_key
 
-    # The extension stores the timeout in ms; LLMClient expects
-    # seconds.  Omitted → module default (None = wait indefinitely).
     timeout_ms = cfg.get("timeoutMs")
     if timeout_ms:
         kwargs["timeout"] = float(timeout_ms) / 1000.0
@@ -154,15 +128,14 @@ def _build_client(request):
     return LLMClient(**kwargs)
 
 
-# ---- request handling --------------------------------------------
-
 def _handle(request):
-    action = (request or {}).get("action")
+    req = request or {}
+    action = req.get("action")
 
     if action == "__ping__":
         return {"success": True, "pong": True}
 
-    text = (request or {}).get("text") or ""
+    text = req.get("text") or req.get("imageUrl") or req.get("imagePath") or ""
     if not action:
         return {"success": False, "reason": "missing 'action'"}
     if not text:
@@ -170,13 +143,10 @@ def _handle(request):
 
     try:
         from deeppeek import llm_scripts
-        from deeppeek.llm import DEFAULT_LLM_MODEL, DEFAULT_LLM_TIMEOUT
+        from deeppeek.llm import DEFAULT_LLM_MODEL, DEFAULT_LLM_TIMEOUT  # noqa: F401
     except ImportError as e:
         return {"success": False,
                 "reason": f"deeppeek not importable by this Python: {e}"}
-    # (DEFAULT_LLM_MODEL / DEFAULT_LLM_TIMEOUT are imported for
-    # documentation parity with editor.py; _build_client uses
-    # LLMClient's own defaults when the request carries nothing.)
 
     if not llm_scripts.is_script(action):
         return {"success": False,
@@ -189,13 +159,13 @@ def _handle(request):
                 "reason": f"load_script({action!r}) threw: {e}"}
 
     try:
-        client = _build_client(request)
+        client = _build_client(req)
     except Exception as e:
         return {"success": False,
                 "reason": f"LLMClient init threw: {e}",
                 "traceback": traceback.format_exc()}
 
-    ctx = _build_ctx(llm_scripts, action, client)
+    ctx = _build_ctx(llm_scripts, action, client, req)
 
     try:
         prompt = mod.build_prompt(text, ctx)
@@ -208,16 +178,11 @@ def _handle(request):
         if getattr(mod, "requires_llm", True):
             reply = client.call(
                 prompt,
-                max_tokens=2048,           # matches editor.py default
-                temperature=0.2,           # matches editor.py default
+                max_tokens=2048,
+                temperature=0.2,
                 tag=f"native:{action}",
             )
             if reply is None:
-                # client.call() stores a human-readable cause on
-                # last_error whenever it returns None — connection
-                # refused, timeout, HTTP error, SSE error frame, etc.
-                # Surface it verbatim so the extension toast actually
-                # explains what went wrong.
                 reason = (client.last_error
                           or f"LLM returned no reply from {client.url}")
                 return {"success": False,
@@ -254,8 +219,6 @@ def _handle(request):
             "reply": reply,
             "output": output}
 
-
-# ---- main loop ---------------------------------------------------
 
 def main():
     while True:
