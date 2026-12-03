@@ -101,7 +101,7 @@ def ensure_requests_available() -> None:
     try:
         import requests  # noqa: F401
         return
-    except ModuleNotFoundError:
+    except ImportError:
         pass
 
     candidate_pythons = ["/usr/bin/python3", shutil.which("python3") or ""]

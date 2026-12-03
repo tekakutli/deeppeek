@@ -145,6 +145,24 @@ async function _eraseDownloadHistoryEntry(downloadId) {
   } catch (_) {}
 }
 
+async function _fetchImageBytesFallback(imageUrl) {
+  if (!imageUrl || typeof fetch !== "function") return {};
+  try {
+    const resp = await fetch(imageUrl, { credentials: "include" });
+    if (!resp.ok) return {};
+    const blob = await resp.blob();
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (!bytes.length) return {};
+    let bin = "";
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return { imageBase64: btoa(bin), imageMime: blob.type || "image/jpeg" };
+  } catch (_) {
+    return {};
+  }
+}
+
 async function handleImageContextMenuClick(info, tab, action, actionId, t0, deps) {
   const { _toastInPage, _tryNativeHost } = deps;
   const tabId = (tab && tab.id != null) ? tab.id : null;
@@ -169,6 +187,7 @@ async function handleImageContextMenuClick(info, tab, action, actionId, t0, deps
   }
 
   const { downloadId, downloadPath, downloadFilename } = await _downloadImageViaBrowser(imageUrl);
+  const fetched = downloadPath ? {} : await _fetchImageBytesFallback(imageUrl);
 
   try {
     await _tryNativeHost(action, actionId, imageUrl, tabId, t0, {
@@ -176,6 +195,7 @@ async function handleImageContextMenuClick(info, tab, action, actionId, t0, deps
       pageUrl,
       downloadPath,
       downloadFilename,
+      ...fetched,
     });
   } finally {
     await _eraseDownloadHistoryEntry(downloadId);
