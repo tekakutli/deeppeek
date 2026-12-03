@@ -17,6 +17,8 @@ from .bridge import (
     FIRST_CONTENT_TIMEOUT_MS,
     SITES,
 )
+from .models import DEFAULT_MODEL
+from .raw import register_raw_flags, run_raw
 from .server import serve
 
 
@@ -40,6 +42,12 @@ def register(sub: argparse._SubParsersAction) -> None:
              "concurrently.  Also used by --shutdown and --which-tab "
              "to locate a running daemon.",
     )
+    p.add_argument(
+        "--model", default=DEFAULT_MODEL,
+        help=f"target model name / site routing key (default: "
+             f"{DEFAULT_MODEL}).",
+    )
+    register_raw_flags(p)
     p.add_argument(
         "--print-output", action="store_true",
         help="echo every text delta the daemon streams back to the "
@@ -618,6 +626,15 @@ def run(args: argparse.Namespace) -> int:
             first_content_timeout_ms=first_content_ms,
             max_duration_ms=max_duration_ms,
         )
+
+        if args.raw:
+            return run_raw(
+                args,
+                bridge=bridge,
+                port=args.port,
+                stderr=sys.stderr,
+                stdout=sys.stdout,
+            )
 
         base = f"http://127.0.0.1:{args.port}/v1"
         print("", file=sys.stderr)

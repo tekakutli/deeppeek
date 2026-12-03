@@ -92,6 +92,7 @@ KEEPALIVE_INTERVAL_S = 15.0
 class OpenAIHandler(BaseHTTPRequestHandler):
     bridge = None  # set by ``serve()`` before ``serve_forever`` runs
     print_output = False  # set by ``serve()``; mirrors --print-output
+    raw_mode = False  # set by ``serve()``; True only under `daemon --raw`
 
     def log_message(self, *args, **kwargs):
         pass  # keep the terminal quiet; aider has its own logs
@@ -230,9 +231,14 @@ class OpenAIHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        if self.raw_mode:
+            self.send_header("Connection", "close")
+        else:
+            self.send_header("Connection", "keep-alive")
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
+        if self.raw_mode:
+            self.close_connection = True
 
         # Opening chunk: role=assistant, empty content.  Required by
         # the OpenAI streaming protocol so the client sees a valid
@@ -417,11 +423,17 @@ def _error(message: str, err_type: str) -> dict:
     return {"error": {"message": message, "type": err_type}}
 
 
-def serve(bridge, port: int = 8766, print_output: bool = False) -> None:
+def serve(
+    bridge,
+    port: int = 8766,
+    print_output: bool = False,
+    raw_mode: bool = False,
+) -> None:
     """Blocking serve loop.  Caller binds ``bridge``, then handles
     Ctrl+C and shuts down ``ExportServer`` in its own finally block."""
     OpenAIHandler.bridge = bridge
     OpenAIHandler.print_output = print_output
+    OpenAIHandler.raw_mode = raw_mode
     httpd = ThreadingHTTPServer(("127.0.0.1", port), OpenAIHandler)
     httpd.daemon_threads = True
     httpd.serve_forever()
