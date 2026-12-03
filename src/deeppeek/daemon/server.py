@@ -96,11 +96,6 @@ class OpenAIHandler(BaseHTTPRequestHandler):
     def log_message(self, *args, **kwargs):
         pass  # keep the terminal quiet; aider has its own logs
 
-    def _default_model(self) -> str:
-        if getattr(self.bridge, "default_site", None) == "gemini":
-            return "gemini-web"
-        return DEFAULT_MODEL
-
     # ---- HTTP verbs ------------------------------------------------
 
     def do_POST(self):
@@ -116,7 +111,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                                    "invalid_request_error"))
             return
 
-        model = req.get("model") or self._default_model()
+        model = req.get("model") or DEFAULT_MODEL
 
         # Probe short-circuit.  A caller that only wants to check
         # reachability sets X-Deeppeek-Probe: 1; we return a valid

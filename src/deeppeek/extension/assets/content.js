@@ -17,6 +17,12 @@
 //   `__dsx_detect_error_json`.  Used by bg-handlers-read.js's legacy
 //   polling fallback to detect server-side error banners (quota,
 //   rate-limit, model unavailable) before returning stale content.
+//
+// CHANGES 2026-12-02
+// ==================
+// · Route dsx_export_post through browser.runtime.sendMessage to the
+//   background script so the fetch runs in the background context
+//   outside Gemini's page connect-src CSP.
 (async function () {
   const PAGE_WORLD_SCRIPTS = [
     "injected.js",                // bootstrap: __dsx__, config, helpers
@@ -148,10 +154,33 @@
     });
   }
 
+  function installFetchProxy() {
+    if (window.__dsx_fetch_proxy_installed__) return;
+    window.__dsx_fetch_proxy_installed__ = true;
+    window.addEventListener("message", (ev) => {
+      if (ev.source !== window) return;
+      const data = ev.data;
+      if (!data || typeof data !== "object") return;
+      const req = data.dsx_export_post;
+      if (!req || typeof req !== "object") return;
+      const { url, payload } = req;
+      if (typeof url !== "string" || !url) return;
+      const body = typeof payload === "string"
+        ? payload
+        : JSON.stringify(payload || {});
+      browser.runtime.sendMessage({
+        type: "DSX_EXPORT_POST",
+        url,
+        body,
+      }).catch(() => {});
+    });
+  }
+
   if (!window.__dsx_content_installed__) {
     window.__dsx_content_installed__ = true;
     injectPageWorldScript();
     installPostMessageBridge();
+    installFetchProxy();
     injectButtonRules();
   }
 
@@ -173,7 +202,7 @@
     if (!ready) {
       injectPageWorldScript();
       installPostMessageBridge();
-      injectButtonRules();
+      installButtonRules();
       return await waitFor(
         () => window.wrappedJSObject
            && typeof window.wrappedJSObject[name] === "function",
@@ -227,8 +256,6 @@
       }
     }
 
-    // NEW: read-only error-banner detection for the polling fallback.
-    // Returns { success: true, error: <obj|null> }.
     if (msg.type === "DSX_DETECT_ERROR") {
       if (!(await ensurePageWorldFn("__dsx_detect_error_json"))) {
         return { success: false,

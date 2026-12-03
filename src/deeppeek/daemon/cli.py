@@ -89,16 +89,10 @@ def register(sub: argparse._SubParsersAction) -> None:
              "open-tab entirely, so it works across container lines "
              "— the tab's container is whatever it already is.  "
              "Mutually exclusive with --reuse-tab, --reuse-tab-in, "
-             "--container, --container-id, and --site.  The id is only "
+             "--container, and --container-id.  The id is only "
              "valid while that tab remains open.",
     )
 
-    p.add_argument(
-        "--site", default=None, metavar="SITE",
-        help=f"target web chat site when opening/finding tabs "
-             f"({', '.join(SITES)}; default: {DEFAULT_SITE}).  "
-             f"Mutually exclusive with --reuse-tab and --reuse-tab-by.",
-    )
     p.add_argument(
         "--container", default=None, metavar="NAME",
         help="open new chat tabs inside the Firefox/Zen "
@@ -146,34 +140,6 @@ def _validate_tab_args(args) -> int | None:
     3 matches the argument-error convention already used by
     `prompt new`, `capture`, and `recover`.
     """
-    if args.site is not None:
-        if not args.site.strip():
-            print("error: --site is empty (whitespace-only)",
-                  file=sys.stderr)
-            return 3
-        if args.site not in SITES:
-            print(
-                f"error: unknown --site {args.site!r} "
-                f"(valid: {', '.join(SITES)})",
-                file=sys.stderr,
-            )
-            return 3
-        if args.reuse_tab:
-            print(
-                "error: --site cannot be combined with --reuse-tab "
-                "(reuse targets the active tab, whose site is "
-                "whatever it already is)",
-                file=sys.stderr,
-            )
-            return 3
-        if args.reuse_tab_by is not None:
-            print(
-                "error: --site cannot be combined with --reuse-tab-by "
-                "(the target tab already has its own site)",
-                file=sys.stderr,
-            )
-            return 3
-
     if args.container is not None and args.container_id is not None:
         print("error: --container and --container-id are mutually "
               "exclusive", file=sys.stderr)
@@ -215,21 +181,20 @@ def _validate_tab_args(args) -> int | None:
 
 
 def _default_mode_and_scope(
-        args) -> tuple[str, str, str | None, str | None, int | None]:
-    """Translate CLI defaults into the (mode, site, container,
+        args) -> tuple[str, str | None, str | None, int | None]:
+    """Translate CLI defaults into the (mode, container,
     container_id, tab_id) tuple that BrowserBridge wants."""
-    site = args.site if args.site is not None else DEFAULT_SITE
     if args.reuse_tab_by is not None:
-        return "by_id", site, None, None, args.reuse_tab_by
+        return "by_id", None, None, args.reuse_tab_by
     if args.reuse_tab:
-        return "reuse_active", site, None, None, None
+        return "reuse_active", None, None, None
     if args.reuse_tab_in is not None:
-        return "reuse_in_container", site, args.reuse_tab_in, None, None
+        return "reuse_in_container", args.reuse_tab_in, None, None
     if args.container is not None:
-        return "new", site, args.container, None, None
+        return "new", args.container, None, None
     if args.container_id is not None:
-        return "new", site, None, args.container_id, None
-    return "new", site, None, None, None
+        return "new", None, args.container_id, None
+    return "new", None, None, None
 
 
 # ---- PID file plumbing (used by --shutdown) -------------------------
@@ -572,11 +537,10 @@ def run(args: argparse.Namespace) -> int:
         if (args.reuse_tab or args.reuse_tab_in is not None
                 or args.reuse_tab_by is not None
                 or args.container is not None
-                or args.container_id is not None
-                or args.site is not None):
+                or args.container_id is not None):
             print(
                 "error: --which-tab is a standalone query; it cannot "
-                "be combined with tab/container/site selection flags",
+                "be combined with tab/container selection flags",
                 file=sys.stderr,
             )
             return 3
@@ -641,13 +605,12 @@ def run(args: argparse.Namespace) -> int:
             if args.max_duration is not None
             else DEFAULT_MAX_DURATION_MS
         )
-        (default_mode, default_site, default_container,
+        (default_mode, default_container,
          default_container_id, default_tab_id) = _default_mode_and_scope(args)
 
         bridge = BrowserBridge(
             ext,
             default_mode=default_mode,
-            default_site=default_site,
             default_container=default_container,
             default_container_id=default_container_id,
             default_tab_id=default_tab_id,
@@ -656,9 +619,6 @@ def run(args: argparse.Namespace) -> int:
             max_duration_ms=max_duration_ms,
         )
 
-        example_model = (
-            "gemini-web" if default_site == "gemini" else "deepseek-web"
-        )
         base = f"http://127.0.0.1:{args.port}/v1"
         print("", file=sys.stderr)
         print(
@@ -672,19 +632,22 @@ def run(args: argparse.Namespace) -> int:
             )
         elif default_mode == "new" and default_container:
             print(
-                f"[daemon] default: new {default_site} tab in container: "
-                f"{default_container}",
+                f"[daemon] default: new tab in container: "
+                f"{default_container} (site from --model, fallback: "
+                f"{DEFAULT_SITE})",
                 file=sys.stderr,
             )
         elif default_mode == "new" and default_container_id:
             print(
-                f"[daemon] default: new {default_site} tab in container-id: "
-                f"{default_container_id}",
+                f"[daemon] default: new tab in container-id: "
+                f"{default_container_id} (site from --model, fallback: "
+                f"{DEFAULT_SITE})",
                 file=sys.stderr,
             )
         elif default_mode == "new":
             print(
-                f"[daemon] default: new {default_site} tab ({SITES[default_site]})",
+                f"[daemon] default: new tab (site from --model, "
+                f"fallback: {DEFAULT_SITE} -> {SITES[DEFAULT_SITE]})",
                 file=sys.stderr,
             )
         elif default_mode == "reuse_active":
@@ -694,8 +657,9 @@ def run(args: argparse.Namespace) -> int:
             )
         elif default_mode == "reuse_in_container":
             print(
-                f"[daemon] default: reuse-or-open {default_site} tab in container: "
-                f"{default_container}",
+                f"[daemon] default: reuse-or-open tab in container: "
+                f"{default_container} (site from --model, fallback: "
+                f"{DEFAULT_SITE})",
                 file=sys.stderr,
             )
         if args.print_output:
@@ -713,7 +677,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"[daemon]   export OPENAI_API_BASE={base}", file=sys.stderr)
         print(f"[daemon]   export OPENAI_API_KEY=dummy", file=sys.stderr)
         print(
-            f"[daemon]   aider --model openai/{example_model}",
+            "[daemon]   aider --model openai/deepseek-web",
             file=sys.stderr,
         )
         print(f"[daemon]   stop with `deeppeek daemon --shutdown`",

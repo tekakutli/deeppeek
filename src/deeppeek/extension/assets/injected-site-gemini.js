@@ -64,6 +64,36 @@
     },
   ];
 
+  // Multilingual "stop"-style labels.  Gemini localizes the composer
+  // stop button ("Stop response" / "Detener respuesta" / "Arrêter…"
+  // / "停止生成" / etc.); the watcher's English-only check used to
+  // silently return false, causing settleNow to fire mid-generation
+  // and either emit stale content or time out with no output.
+  function _matchesStopLabel(label) {
+    if (!label) return false;
+    const s = String(label).trim().toLowerCase();
+    // Latin-script languages
+    if (/^(stop|detener|cancel(ar)?|abbrechen|arr[eê]ter|ferma|parar)\b/i
+        .test(s)) {
+      return true;
+    }
+    // CJK (no word boundaries)
+    if (/^停止/.test(s)) return true;
+    return false;
+  }
+
+  function isGenerating() {
+    for (const btn of document.querySelectorAll('button, [role="button"]')) {
+      const r = btn.getBoundingClientRect();
+      if (r.width === 0 || r.height === 0) continue;
+      const label = btn.getAttribute("aria-label") || "";
+      if (_matchesStopLabel(label)) return true;
+      const text = (btn.textContent || "").trim();
+      if (text && _matchesStopLabel(text)) return true;
+    }
+    return false;
+  }
+
   function _isVisible(el) {
     if (!el || !el.isConnected) return false;
     const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
@@ -83,9 +113,28 @@
   }
 
   function findChatContainer() {
-    return document.querySelector(
-      "infinite-scroller, .chat-history, main, [role='main']")
-      || document.body;
+    // Gemini has multiple <infinite-scroller> elements (chat list,
+    // sidebar, main thread) and the first in document order is not
+    // the conversation.  Preference order: outermost chat-window,
+    // then <main class="chat-app">, then <chat-app>, then any
+    // infinite-scroller — but only pick a candidate that actually
+    // holds conversation turns.  Falls back to <body> so extraction
+    // degrades gracefully rather than returning [].
+    const candidates = [];
+    for (const sel of [
+      "chat-window",
+      "main.chat-app",
+      "chat-app",
+      "infinite-scroller",
+    ]) {
+      for (const el of document.querySelectorAll(sel)) candidates.push(el);
+    }
+    for (const c of candidates) {
+      if (c.querySelector("user-query") || c.querySelector("model-response")) {
+        return c;
+      }
+    }
+    return candidates[0] || document.body;
   }
 
   function countMessages(container) {
@@ -107,11 +156,17 @@
 
   function findAnswerMarkdown(messageEl, isInsideThinking) {
     if (!messageEl) return null;
+    // Ordered by specificity.  NOTE: .response-content and
+    // .response-container are intentionally excluded — they wrap the
+    // "Gemini dijo" chrome line, not just the answer body.  The
+    // elements below all report the bare answer text (verified live:
+    // ~34 chars for "Hey! How can I help you out today?").
     const candidates = messageEl.querySelectorAll(
-      ".model-response-text, .markdown, message-content, .response-content");
+      "message-content, .markdown-main-panel, .markdown, .model-response-text");
     for (let i = candidates.length - 1; i >= 0; i--) {
       if (!isInsideThinking(candidates[i])) return candidates[i];
     }
+    // Fallback: skip thinking content by walking children of the turn.
     return messageEl;
   }
 
@@ -326,7 +381,10 @@
       if (!_isVisible(node)) continue;
       const tag = (node.tagName || "").toLowerCase();
       if (tag === "user-query") {
-        const txt = (node.innerText || "").trim();
+        // <user-query> may carry edit-button chrome; .query-text is
+        // the bare prompt container (verified live).
+        const qt = node.querySelector(".query-text");
+        const txt = (qt ? qt.innerText : node.innerText || "").trim();
         if (txt) out.push({ role: "user", content: txt });
       } else if (tag === "model-response") {
         const md = findAnswerMarkdown(node, isInsideThinking);
@@ -351,6 +409,7 @@
     readLastAssistantInnerText,
     allSendButtonCandidates,
     isSendButtonEnabled,
+    isGenerating,
     getChipCount,
     findComposer,
     findDropTarget,

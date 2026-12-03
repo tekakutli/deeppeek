@@ -62,14 +62,12 @@ class BrowserBridge:
         tab_id       int | None      (mode == "by_id")
         site         "deepseek" | "gemini"  (legacy explicit override)
 
-    The target web chat *site* is normally derived from the `model`
-    argument (via `daemon/models.py` `resolve_model()`): e.g.
+    The target web chat *site* is derived from the `model` argument
+    (via `daemon/models.py` `resolve_model()`): e.g.
     `--model gemini_model` → Gemini, `--model deeppeek_model` (and
     `deepseek-web` / `deepseek-reasoner-web`) → DeepSeek.  Unknown
-    models fall back to the daemon's `--site` default.  An explicit
-    `site` in `tab_options` still wins for backward compatibility,
-    but the answer/editor commands no longer send one — they use
-    `--model` instead.
+    models fall back to `DEFAULT_SITE`.  An explicit `site` in
+    `tab_options` still wins for backward compatibility.
 
     `mode == "new"` opens a fresh tab for the resolved site (in
     `container` / `container_id` when given).  `reuse_active` targets
@@ -101,7 +99,6 @@ class BrowserBridge:
         server,
         *,
         default_mode: str = "new",
-        default_site: str = DEFAULT_SITE,
         default_container: str | None = None,
         default_container_id: str | None = None,
         default_tab_id: int | None = None,
@@ -114,11 +111,8 @@ class BrowserBridge:
         if default_mode not in (
                 "new", "reuse_active", "reuse_in_container", "by_id"):
             raise ValueError(f"unknown default_mode: {default_mode!r}")
-        if default_site not in SITES:
-            raise ValueError(f"unknown default_site: {default_site!r}")
         self.server = server
         self.default_mode = default_mode
-        self.default_site = default_site
         self.default_container = default_container
         self.default_container_id = default_container_id
         self.default_tab_id = default_tab_id
@@ -207,18 +201,13 @@ class BrowserBridge:
         daemon defaults.
 
         Priority (lowest to highest):
-            1. daemon `default_site` (--site fallback)
+            1. `DEFAULT_SITE` fallback
             2. `model`'s spec.site (via `resolve_model`)
             3. `request_opts["site"]` (legacy explicit override)
-
-        The answer/editor commands no longer send `site` — the model
-        name is the source of truth.  Keeping layer 3 in place means
-        an out-of-tree caller that still includes `deeppeek.tab.site`
-        in its request body keeps working.
         """
         opts = {
             "mode": self.default_mode,
-            "site": self.default_site,
+            "site": DEFAULT_SITE,
             "container": self.default_container,
             "container_id": self.default_container_id,
             "tab_id": self.default_tab_id,
@@ -374,7 +363,10 @@ class BrowserBridge:
         # Consume deltas until watch-done.
         total = 0
         watch_start = time.monotonic()
-        deadline = watch_start + WATCH_MAX_WAIT
+        max_wait = max(
+            WATCH_MAX_WAIT, (self.max_duration_ms / 1000.0) + 10.0
+        )
+        deadline = watch_start + max_wait
         last_heartbeat = watch_start
         while time.monotonic() < deadline:
             try:
@@ -489,7 +481,7 @@ class BrowserBridge:
                 return
 
         raise BridgeError(
-            f"watch timed out after {WATCH_MAX_WAIT:.0f}s "
+            f"watch timed out after {max_wait:.0f}s "
             f"(received {total:,} chars)"
         )
 

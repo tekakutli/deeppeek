@@ -194,21 +194,25 @@
     const includeForked = !!(args && args.include_forked);
     const sessionId = window.__dsx__.getSessionIdFromURL();
     const adapter = _siteAdapter();
+    // Only DeepSeek has API / IDB / Fiber paths.  Other sites (Gemini)
+    // go straight to their DOM extractor — the server paths can never
+    // succeed there and just add latency.
+    const tryServerPaths = !adapter || adapter.id === "deepseek";
     let messages = null;
     let source = null;
 
-    // 1. API (DeepSeek / session-based)
-    if (sessionId) {
+    // 1. API
+    if (tryServerPaths && sessionId) {
       try {
         messages = await extractViaApi(sessionId, includeForked);
         if (messages && messages.length) source = "api";
       } catch (e) {
-        console.log("[deeppeek:api] fetch failed:", e && e.message);
+        console.log("[deeppeek:api] threw:", e);
       }
     }
 
     // 2. IndexedDB fallback
-    if ((!messages || !messages.length) && sessionId
+    if (tryServerPaths && (!messages || !messages.length) && sessionId
         && typeof window.__dsx__.extractViaIndexedDB === "function") {
       try {
         messages = await window.__dsx__.extractViaIndexedDB(
@@ -220,7 +224,7 @@
     }
 
     // 3. Fiber fallback
-    if ((!messages || !messages.length)
+    if (tryServerPaths && (!messages || !messages.length)
         && typeof window.__dsx__.extractViaFiber === "function") {
       try {
         messages = window.__dsx__.extractViaFiber();

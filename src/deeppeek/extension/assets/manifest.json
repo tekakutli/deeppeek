@@ -44,6 +44,7 @@
       "bg-tabs.js",
       "bg-contextmenu-image.js",
       "bg-contextmenu.js",
+      "bg-export-post.js",
       "bg-main.js"
     ]
   },

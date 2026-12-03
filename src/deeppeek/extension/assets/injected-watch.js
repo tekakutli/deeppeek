@@ -1,5 +1,5 @@
-// Streaming watcher (v19, batch mode + wait-for-reply fast path
-// + error-banner detection).
+// Streaming watcher (v22: live delta/rewrite streaming + settle-tick
+// completion + content-script /export POST bridge).
 (function () {
   "use strict";
   if (!window.__dsx__) window.__dsx__ = {};
@@ -17,6 +17,21 @@
     "Copy", "Download",
     "Start", "End",
   ]);
+
+  function _matchesStopLabel(label) {
+    if (!label) return false;
+    const s = String(label).trim().toLowerCase();
+    if (/^(stop|detener|cancel(ar)?|abbrechen|arr[eê]ter|ferma|parar)\b/i
+        .test(s)) {
+      return true;
+    }
+    if (/^停止/.test(s)) return true;
+    return false;
+  }
+
+  function _postToDaemon(url, payload) {
+    window.postMessage({ dsx_export_post: { url, payload } }, "*");
+  }
 
   function _siteAdapter() {
     if (typeof window.__dsx__.getSiteAdapter === "function") {
@@ -36,6 +51,11 @@
   }
 
   function isGenerating() {
+    const adapter = _siteAdapter();
+    if (adapter && typeof adapter.isGenerating === "function") {
+      try { return !!adapter.isGenerating(); }
+      catch (_) { /* fall through */ }
+    }
     if (typeof window.__dsx__.isGenerating === "function") {
       try { return !!window.__dsx__.isGenerating(); }
       catch (_) { /* fall through */ }
@@ -46,10 +66,7 @@
       const label = (btn.getAttribute("aria-label") || "").toLowerCase().trim();
       const text = (btn.textContent || "").toLowerCase().trim();
       const testid = (btn.getAttribute("data-testid") || "").toLowerCase().trim();
-      if (label === "stop" || label === "stop generating"
-          || label === "stop response"
-          || label === "停止" || label === "停止生成"
-          || text === "stop" || text === "停止"
+      if (_matchesStopLabel(label) || _matchesStopLabel(text)
           || testid === "stop" || testid === "stop-button"
           || testid === "stop-generating") return true;
     }
@@ -284,14 +301,11 @@
   };
 
   // =====================================================================
-  // watch — heavyweight streaming
+  // watch — live streaming + settle-tick completion
   // =====================================================================
 
   async function fetchFinalFromApi(batchId) {
     if (typeof window.__dsx_extract !== "function") {
-      console.warn(
-        `[DSX-WATCH ${batchId}] __dsx_extract unavailable ` +
-        `(injected-extract.js not loaded)`);
       return null;
     }
     const timeoutPromise = new Promise((_, reject) => {
@@ -311,96 +325,100 @@
           return msgs[i].content;
         }
       }
-      console.warn(
-        `[DSX-WATCH ${batchId}] extract returned no assistant content ` +
-        `(${msgs.length} msg(s))`);
       return null;
-    } catch (e) {
-      console.warn(
-        `[DSX-WATCH ${batchId}] extract failed:`,
-        e && e.message ? e.message : e);
+    } catch (_) {
       return null;
     }
   }
 
-  function createWatcher(batchId, opts, onDelta, onDone) {
-    const settleGraceMs = Math.max(100, opts.settle_ms || 400);
-    const maxDurationMs = Math.max(5000, opts.max_duration_ms || 180000);
+  function createWatcher(batchId, opts, onDelta, onRewrite, onDone) {
+    const pollIntervalMs = Math.max(100, Number(opts.poll_interval_ms) || 300);
+    const settleTicks = Math.max(1, Number(opts.settle_ticks) || 5);
+    const maxDurationMs = Math.max(5000, Number(opts.max_duration_ms) || 180000);
     const submitTimeoutMs = Math.max(
-      5000, opts.submit_timeout_ms || _SUBMIT_TIMEOUT_MS);
+      5000, Number(opts.submit_timeout_ms) || _SUBMIT_TIMEOUT_MS);
+    const firstContentTimeoutMs = Math.max(
+      5000, Number(opts.first_content_timeout_ms) || 600000);
 
     const startedAt = Date.now();
     let stopped = false;
     let msgObserver = null;
     let container = null;
     let containerPollTimer = null;
-    let safetyPollTimer = null;
-    let settleTimer = null;
+    let pollTimer = null;
     let rafScheduled = false;
+    let settling = false;
+
+    let submitted = false;
+    let submitConfirmedAt = 0;
     let sawGenerating = false;
+    let hasNewAssistantContent = false;
+    let emittedText = "";
+    let stableTicks = 0;
     let emitted = false;
+
     let initialMsgCount = 0;
     let initialLastMsgLen = 0;
+    let baselineAssistantContent = "";
 
     function stop(reason, error) {
       if (stopped) return;
       stopped = true;
       console.log(`[DSX-WATCH ${batchId}] STOP reason=${reason} ` +
-        `emitted=${emitted}` +
+        `emitted=${emitted} chars=${emittedText.length}` +
         (error ? ` error=${error.pattern}/${error.category}` : ""));
       if (msgObserver) msgObserver.disconnect();
-      if (settleTimer) clearTimeout(settleTimer);
       if (containerPollTimer) clearInterval(containerPollTimer);
-      if (safetyPollTimer) clearInterval(safetyPollTimer);
+      if (pollTimer) clearInterval(pollTimer);
       watchers.delete(batchId);
       onDone(reason, error);
     }
 
-    async function settleNow() {
-      settleTimer = null;
-      if (stopped) return;
-
-      const earlyErr = detectError(container);
-      if (earlyErr) { stop("error_banner", earlyErr); return; }
-
-      if (isGenerating()) {
-        sawGenerating = true;
-        return;
+    function emitCurrentText(nextText) {
+      if (!nextText || nextText === emittedText) {
+        return false;
       }
-
-      let content = await fetchFinalFromApi(batchId);
-
-      if (stopped) return;
-
-      const lateErr = detectError(container);
-      if (lateErr) { stop("error_banner", lateErr); return; }
-
-      let source = "api";
-
-      if (!content) {
-        content = filterChrome(readLastAssistantInnerText(container));
-        source = "innerText-fallback";
-      }
-
-      if (content) {
+      if (!emittedText || nextText.startsWith(emittedText)) {
+        const delta = nextText.slice(emittedText.length);
+        emittedText = nextText;
         emitted = true;
-        console.log(
-          `[DSX-WATCH ${batchId}] EMIT_FINAL ` +
-          `source=${source} len=${content.length} ` +
-          `hasFences=${content.indexOf(String.fromCharCode(96,96,96)) >= 0} ` +
-          `preview=${JSON.stringify(content.slice(0, 150))}`);
-        onDelta(content);
+        if (delta) onDelta(delta);
       } else {
-        console.warn(
-          `[DSX-WATCH ${batchId}] EMIT_FINAL no content available ` +
-          `(api=null, dom='')`);
+        emittedText = nextText;
+        emitted = true;
+        onRewrite(nextText);
       }
-
-      stop("settled");
+      return true;
     }
 
-    function extractAndEmit() {
-      if (stopped) return;
+    async function finalizeAndStop() {
+      if (settling || stopped) return;
+      settling = true;
+      try {
+        const lateErr = detectError(container);
+        if (lateErr) {
+          stop("error_banner", lateErr);
+          return;
+        }
+
+        const apiContent = await fetchFinalFromApi(batchId);
+        if (stopped) return;
+
+        const domContent = filterChrome(readLastAssistantInnerText(container));
+        const finalContent = apiContent || domContent;
+
+        if (finalContent && finalContent.trim() !== baselineAssistantContent) {
+          emitCurrentText(finalContent);
+        }
+
+        stop("settled");
+      } finally {
+        settling = false;
+      }
+    }
+
+    function tick() {
+      if (stopped || settling) return;
 
       const err = detectError(container);
       if (err) {
@@ -419,14 +437,24 @@
       }
 
       const gen = isGenerating();
+      const curAssistantText = filterChrome(
+        readLastAssistantInnerText(container));
+      const trimmedCur = curAssistantText.trim();
 
-      if (!sawGenerating) {
+      if (trimmedCur && trimmedCur !== baselineAssistantContent) {
+        hasNewAssistantContent = true;
+      }
+
+      if (!submitted) {
         const curCount = _countMessages(container);
         const lastMsg = _lastMessageEl(container);
         const curMsgLen = lastMsg ? (lastMsg.innerText || "").length : 0;
-        if (gen || curCount > initialMsgCount
+        if (gen || hasNewAssistantContent
+            || curCount > initialMsgCount
             || curMsgLen > initialLastMsgLen) {
-          sawGenerating = true;
+          submitted = true;
+          submitConfirmedAt = Date.now();
+          if (gen) sawGenerating = true;
           console.log(`[DSX-WATCH ${batchId}] SUBMIT_CONFIRMED`);
         } else if (Date.now() - startedAt > submitTimeoutMs) {
           console.warn(
@@ -437,24 +465,36 @@
       }
 
       if (gen) {
-        if (settleTimer) {
-          clearTimeout(settleTimer);
-          settleTimer = null;
+        sawGenerating = true;
+        stableTicks = 0;
+      }
+
+      if (hasNewAssistantContent) {
+        const changed = emitCurrentText(curAssistantText);
+        if (changed) {
+          stableTicks = 0;
+        } else if (!gen) {
+          stableTicks++;
+        }
+      } else if (!sawGenerating) {
+        if (submitConfirmedAt
+            && Date.now() - submitConfirmedAt > firstContentTimeoutMs) {
+          stop("no_first_content");
         }
         return;
       }
 
-      if (!settleTimer) {
-        settleTimer = setTimeout(settleNow, settleGraceMs);
+      if (!gen && hasNewAssistantContent && stableTicks >= settleTicks) {
+        finalizeAndStop();
       }
     }
 
-    function scheduleExtract() {
-      if (rafScheduled) return;
+    function scheduleTick() {
+      if (rafScheduled || stopped) return;
       rafScheduled = true;
       requestAnimationFrame(() => {
         rafScheduled = false;
-        extractAndEmit();
+        tick();
       });
     }
 
@@ -463,11 +503,16 @@
       initialMsgCount = _countMessages(el);
       const last = _lastMessageEl(el);
       initialLastMsgLen = last ? (last.innerText || "").length : 0;
-      msgObserver = new MutationObserver(() => scheduleExtract());
+      baselineAssistantContent =
+        filterChrome(readLastAssistantInnerText(el)).trim();
+      console.log(
+        `[DSX-WATCH ${batchId}] startObserving: initialCount=` +
+        `${initialMsgCount} baselineLen=${baselineAssistantContent.length}`);
+      msgObserver = new MutationObserver(() => scheduleTick());
       msgObserver.observe(el, {
         childList: true, characterData: true, subtree: true,
       });
-      extractAndEmit();
+      tick();
     }
 
     const tryObserve = () => {
@@ -486,19 +531,19 @@
     tryObserve();
     if (!container) containerPollTimer = setInterval(tryObserve, 50);
 
-    safetyPollTimer = setInterval(() => {
+    pollTimer = setInterval(() => {
       if (stopped) return;
       const fresh = findChatContainer();
       if (fresh && fresh !== container) {
         if (msgObserver) msgObserver.disconnect();
         container = fresh;
-        msgObserver = new MutationObserver(() => scheduleExtract());
+        msgObserver = new MutationObserver(() => scheduleTick());
         msgObserver.observe(container, {
           childList: true, characterData: true, subtree: true,
         });
       }
-      extractAndEmit();
-    }, 200);
+      tick();
+    }, pollIntervalMs);
 
     return { stop: () => { if (!stopped) stop("client_stop"); } };
   }
@@ -520,21 +565,24 @@
     const port = (typeof args.port === "number") ? args.port : 8765;
     const base = `http://127.0.0.1:${port}`;
     console.log(
-      `DSX:watch start (batch=${batchId}, port=${port}, mode=batch)`);
+      `DSX:watch start (batch=${batchId}, port=${port}, mode=live-stream)`);
 
     const existing = watchers.get(batchId);
     if (existing) existing.stop();
 
     const onDelta = (delta) => {
-      fetch(`${base}/export`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          __ack: "watch-delta",
-          batch_id: batchId,
-          delta,
-        }),
-      }).catch(() => {});
+      _postToDaemon(`${base}/export`, {
+        __ack: "watch-delta",
+        batch_id: batchId,
+        delta,
+      });
+    };
+    const onRewrite = (content) => {
+      _postToDaemon(`${base}/export`, {
+        __ack: "watch-rewrite",
+        batch_id: batchId,
+        content,
+      });
     };
     const onDone = (reason, error) => {
       const payload = {
@@ -543,16 +591,12 @@
         reason,
       };
       if (error) payload.error = error;
-      fetch(`${base}/export`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      }).catch(() => {});
+      _postToDaemon(`${base}/export`, payload);
     };
 
-    const w = createWatcher(batchId, args, onDelta, onDone);
+    const w = createWatcher(batchId, args, onDelta, onRewrite, onDone);
     watchers.set(batchId, w);
-    return JSON.stringify({ success: true, mode: "batch-api" });
+    return JSON.stringify({ success: true, mode: "live-stream" });
   };
 
   window.__dsx_stopWatch = function (argsJson) {
