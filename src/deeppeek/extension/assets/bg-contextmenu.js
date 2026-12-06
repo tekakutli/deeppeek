@@ -77,6 +77,11 @@ const CONTEXT_MENU_ACTIONS = {
     nativeScript: "summarize_to_pastebin",
     contexts: ["selection"],
   },
+  "send_as_is": {
+    title: "Send As Is",
+    nativeScript: "send_as_is",
+    contexts: ["selection"],
+  },
   ..._IMAGE_ACTIONS,
 };
 
