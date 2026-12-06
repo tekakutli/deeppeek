@@ -6,6 +6,10 @@
 // Added 2026-11-24: get-active-tab event listener (read-only query
 // backing the CLI's `deeppeek daemon --which-tab` flag).  Handler
 // lives in bg-bind.js alongside the other tab helpers.
+//
+// Added 2026-11-26: navigate-tab event listener (backs the CLI's
+// `--fresh-tab-by TAB_ID` / per-request `tab.navigate_home: true`).
+// Handler also lives in bg-bind.js.
 function attachHandlers(es, port) {
   const tag = `[${port}]`;
 
@@ -56,6 +60,11 @@ function attachHandlers(es, port) {
     let data = {};
     try { data = JSON.parse(e.data || "{}"); } catch (_) {}
     handleGetActiveTab(data, port);
+  });
+  es.addEventListener("navigate-tab", (e) => {
+    let data = {};
+    try { data = JSON.parse(e.data || "{}"); } catch (_) {}
+    handleNavigateTab(data, port);
   });
 
   // ---- composer events ----

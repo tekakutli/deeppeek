@@ -19,7 +19,19 @@
 //      `deeppeek daemon --which-tab` flag.  Never opens, submits
 //      to, or mutates any tab.
 //
-//   3. Expose `_targetTab(data)` — used by every composer handler
+//   3. Handle the `navigate-tab` SSE event.  Navigates the pinned
+//      tab to a given URL — the site's stock chat URL, in the
+//      current usage — via `tabs.update({url})` (or
+//      `tabs.reload({bypassCache: true})` if the tab is already
+//      there), then waits for `status: "complete"` on the target
+//      host.  Backs the CLI's `--fresh-tab-by TAB_ID` flag and the
+//      per-request `tab.navigate_home: true` body field.  Identical
+//      tab targeting to bind-tab, plus a fresh-chat navigation
+//      before the daemon submits — gives each request a clean
+//      conversation context even when the tab is being shared with
+//      a human or a prior request.
+//
+//   4. Expose `_targetTab(data)` — used by every composer handler
 //      (attach / type / enter / clear) and the read handlers
 //      (watch / extract / retry-last / extract-attachments).  The
 //      helper preserves backward compatibility: if `data.tab_id` is
@@ -176,7 +188,8 @@ async function handleBindTab(data, port) {
 //   4. error with no candidates (if no supported tab is open)
 //
 // The daemon never uses this to open or submit; it only lets the
-// operator copy the id into `--reuse-tab-by TAB_ID`.
+// operator copy the id into `--reuse-tab-by TAB_ID` /
+// `--fresh-tab-by TAB_ID`.
 async function handleGetActiveTab(data, port) {
   const batchId = data.batch_id;
   const tag = `[${port}]`;
@@ -239,6 +252,174 @@ async function handleGetActiveTab(data, port) {
   console.log(`DSX:${tag} get-active-tab result:`, result);
   await postAck(port, {
     __ack: "get-active-tab", batch_id: batchId, result,
+  });
+}
+
+// navigate-tab — navigate the pinned tab to a given URL and wait for
+// it to finish loading.
+//
+// Backs the daemon's `--fresh-tab-by TAB_ID` (and per-request
+// `tab.navigate_home: true`).  The daemon passes the target URL —
+// `SITES[site]` from `daemon/bridge.py`, derived from the request's
+// `model` field — so this handler doesn't need to know about chat
+// sites itself.
+//
+// Uses `tabs.update({url})` when the tab is elsewhere, and
+// `tabs.reload({bypassCache: true})` when it's already at the stock
+// URL (so a stale SPA state can't survive).  Either way, we require
+// seeing `status: "loading"` before accepting the matching
+// `status: "complete"` — otherwise a stale "complete" snapshot from
+// the pre-navigation page could resolve us early (this is exactly
+// why we can't reuse `waitForTabComplete` from bg-onmessage.js).
+async function handleNavigateTab(data, port) {
+  const batchId = data.batch_id;
+  const tag = `[${port}]`;
+  const requestedId = (data.tab_id != null) ? data.tab_id : null;
+  const targetUrl = data.url;
+
+  if (requestedId == null || !targetUrl) {
+    await postAck(port, {
+      __ack: "navigate-tab", batch_id: batchId,
+      result: { success: false, reason: "tab_id and url required" },
+    });
+    return;
+  }
+
+  let result;
+  try {
+    const tab = await browser.tabs.get(requestedId);
+    if (!tab) {
+      result = { success: false,
+                 reason: `tab ${requestedId} not found` };
+    } else if (!isSupportedTab(tab)) {
+      result = { success: false,
+                 reason: `tab ${requestedId} is not a supported chat URL`,
+                 url: tab.url };
+    } else {
+      const { tab: ready, error: navigateError } =
+        await navigateTabAndWait(requestedId, targetUrl,
+                                 TAB_LOAD_TIMEOUT_MS);
+
+      if (navigateError) {
+        result = {
+          success: false,
+          reason: `navigate threw: ${navigateError}`,
+        };
+      } else if (!ready) {
+        // Timeout: report whatever state the tab is in now so the
+        // daemon's submit retry can still recover.
+        const t = await browser.tabs.get(requestedId).catch(() => tab);
+        result = {
+          success: true,
+          tab_id: (t && t.id != null) ? t.id : requestedId,
+          url: (t && t.url) || targetUrl,
+          reason: "navigation did not report 'complete' within " +
+                  `${TAB_LOAD_TIMEOUT_MS}ms — submit may retry`,
+        };
+      } else {
+        result = {
+          success: true,
+          tab_id: ready.id != null ? ready.id : requestedId,
+          url: ready.url || targetUrl,
+        };
+      }
+    }
+  } catch (err) {
+    result = {
+      success: false,
+      reason: `navigate threw: ${err.message || err}`,
+    };
+  }
+
+  console.log(`DSX:${tag} navigate-tab result:`, result);
+  await postAck(port, {
+    __ack: "navigate-tab", batch_id: batchId, result,
+  });
+}
+
+// navigateTabAndWait — drive the tab to `targetUrl` (navigate or
+// reload) and resolve when the page finishes loading on the target
+// host.  Returns {tab, error}:
+//
+//   · tab:   the completed tabs.Tab, or null on timeout / navigation
+//            throw
+//   · error: the tabs.update/reload error message, or null
+//
+// Why not `waitForTabComplete` from bg-onmessage.js: that helper
+// begins by checking the tab's CURRENT status, and resolves
+// immediately if it's already "complete" on the target host.  After
+// we hand off `tabs.update`/`tabs.reload`, the tab is briefly still
+// "complete" at the pre-navigation URL (which, when navigating from
+// `chat.deepseek.com/a/chat/s/abc123` to `chat.deepseek.com/`, is
+// still the same host) — so `waitForTabComplete` would hand the
+// daemon a tab that's about to be torn down.  We require seeing
+// "loading" first, so a stale "complete" snapshot can't resolve us
+// early.
+function navigateTabAndWait(tabId, targetUrl, timeoutMs) {
+  return new Promise((resolve) => {
+    let done = false;
+    let sawLoading = false;
+    let navigateError = null;
+    const targetHost = hostForUrl(targetUrl);
+
+    const finish = (t) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try {
+        browser.tabs.onUpdated.removeListener(listener);
+      } catch (_) {}
+      resolve({ tab: t, error: navigateError });
+    };
+
+    const timer = setTimeout(() => finish(null), timeoutMs);
+
+    const listener = (changedId, changeInfo, tab) => {
+      if (changedId !== tabId) return;
+      if (changeInfo.status === "loading") {
+        sawLoading = true;
+        return;
+      }
+      if (changeInfo.status !== "complete") return;
+      if (!sawLoading) return;  // stale "complete" from before navigation
+      const url = (tab && tab.url) || "";
+      if (!url.includes(targetHost)) return;
+      finish(tab);
+    };
+
+    browser.tabs.onUpdated.addListener(listener);
+
+    browser.tabs.get(tabId).then((tab) => {
+      if (!tab) {
+        navigateError = "tab not found";
+        finish(null);
+        return;
+      }
+      const current = tab.url || "";
+      // Normalize for comparison: keep origin + path (strip trailing
+      // slash and any fragment), so `chat.deepseek.com/#foo` and
+      // `chat.deepseek.com/` are treated as the same stock URL.
+      const norm = (u) => {
+        try {
+          const parsed = new URL(u);
+          let path = parsed.pathname.replace(/\/$/, "");
+          if (path === "") path = "/";
+          return parsed.origin + path;
+        } catch (_) {
+          return u;
+        }
+      };
+      if (norm(current) === norm(targetUrl)) {
+        // Already at the stock URL — reload with bypassCache so any
+        // stale SPA state (partial conversation, autocomplete, etc.)
+        // is discarded.
+        return browser.tabs.reload(tabId, { bypassCache: true });
+      }
+      return browser.tabs.update(tabId, { url: targetUrl });
+    }).catch((err) => {
+      navigateError = (err && err.message) || String(err);
+      finish(null);
+    });
   });
 }
 

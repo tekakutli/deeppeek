@@ -97,8 +97,23 @@ def register(sub: argparse._SubParsersAction) -> None:
              "open-tab entirely, so it works across container lines "
              "— the tab's container is whatever it already is.  "
              "Mutually exclusive with --reuse-tab, --reuse-tab-in, "
-             "--container, and --container-id.  The id is only "
-             "valid while that tab remains open.",
+             "--fresh-tab-by, --container, and --container-id.  "
+             "The id is only valid while that tab remains open.",
+    )
+    mode_group.add_argument(
+        "--fresh-tab-by", type=int, default=None, metavar="TAB_ID",
+        help="pin every request to this exact browser tab id AND "
+             "first navigate that tab to the site's stock chat URL "
+             "(`chat.deepseek.com/` for DeepSeek, "
+             "`gemini.google.com/app` for Gemini — derived from "
+             "`--model`) before submitting.  The extension reloads "
+             "with bypassCache when the tab is already at the stock "
+             "URL, so each request gets a genuinely fresh "
+             "conversation.  Identical tab targeting to "
+             "--reuse-tab-by.  Mutually exclusive with --reuse-tab, "
+             "--reuse-tab-in, --reuse-tab-by, --container, and "
+             "--container-id.  The id is only valid while that tab "
+             "remains open.",
     )
 
     p.add_argument(
@@ -106,14 +121,14 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="open new chat tabs inside the Firefox/Zen "
              "Container Tab whose display name matches NAME.  "
              "Mutually exclusive with --container-id, --reuse-tab, "
-             "--reuse-tab-in, and --reuse-tab-by.",
+             "--reuse-tab-in, --reuse-tab-by, and --fresh-tab-by.",
     )
     p.add_argument(
         "--container-id", default=None, metavar="COOKIE_STORE_ID",
         help="open new chat tabs inside the container with this "
              "raw cookieStoreId (e.g. 'firefox-container-3').  "
              "Mutually exclusive with --container, --reuse-tab, "
-             "--reuse-tab-in, and --reuse-tab-by.",
+             "--reuse-tab-in, --reuse-tab-by, and --fresh-tab-by.",
     )
 
     p.add_argument(
@@ -176,12 +191,18 @@ def _validate_tab_args(args) -> int | None:
         print("error: --reuse-tab-in and --container/--container-id "
               "are mutually exclusive", file=sys.stderr)
         return 3
-    # argparse already excludes --reuse-tab-by vs --reuse-tab /
-    # --reuse-tab-in via mode_group; it does NOT know about the
-    # container flags, so enforce that here.
+    # argparse already excludes --reuse-tab-by / --fresh-tab-by vs
+    # --reuse-tab / --reuse-tab-in via mode_group; it does NOT know
+    # about the container flags, so enforce that here.
     if args.reuse_tab_by is not None and (
             args.container is not None or args.container_id is not None):
         print("error: --reuse-tab-by cannot be combined with "
+              "--container/--container-id (the target tab already "
+              "has its own container)", file=sys.stderr)
+        return 3
+    if args.fresh_tab_by is not None and (
+            args.container is not None or args.container_id is not None):
+        print("error: --fresh-tab-by cannot be combined with "
               "--container/--container-id (the target tab already "
               "has its own container)", file=sys.stderr)
         return 3
@@ -189,20 +210,23 @@ def _validate_tab_args(args) -> int | None:
 
 
 def _default_mode_and_scope(
-        args) -> tuple[str, str | None, str | None, int | None]:
+        args) -> tuple[str, str | None, str | None, int | None, bool]:
     """Translate CLI defaults into the (mode, container,
-    container_id, tab_id) tuple that BrowserBridge wants."""
+    container_id, tab_id, navigate_home) tuple that BrowserBridge
+    wants."""
+    if args.fresh_tab_by is not None:
+        return "by_id", None, None, args.fresh_tab_by, True
     if args.reuse_tab_by is not None:
-        return "by_id", None, None, args.reuse_tab_by
+        return "by_id", None, None, args.reuse_tab_by, False
     if args.reuse_tab:
-        return "reuse_active", None, None, None
+        return "reuse_active", None, None, None, False
     if args.reuse_tab_in is not None:
-        return "reuse_in_container", args.reuse_tab_in, None, None
+        return "reuse_in_container", args.reuse_tab_in, None, None, False
     if args.container is not None:
-        return "new", args.container, None, None
+        return "new", args.container, None, None, False
     if args.container_id is not None:
-        return "new", None, args.container_id, None
-    return "new", None, None, None
+        return "new", None, args.container_id, None, False
+    return "new", None, None, None, False
 
 
 # ---- PID file plumbing (used by --shutdown) -------------------------
@@ -544,6 +568,7 @@ def run(args: argparse.Namespace) -> int:
         # no sense here and indicate a scripting error.
         if (args.reuse_tab or args.reuse_tab_in is not None
                 or args.reuse_tab_by is not None
+                or args.fresh_tab_by is not None
                 or args.container is not None
                 or args.container_id is not None):
             print(
@@ -614,7 +639,8 @@ def run(args: argparse.Namespace) -> int:
             else DEFAULT_MAX_DURATION_MS
         )
         (default_mode, default_container,
-         default_container_id, default_tab_id) = _default_mode_and_scope(args)
+         default_container_id, default_tab_id,
+         default_navigate_home) = _default_mode_and_scope(args)
 
         bridge = BrowserBridge(
             ext,
@@ -622,6 +648,7 @@ def run(args: argparse.Namespace) -> int:
             default_container=default_container,
             default_container_id=default_container_id,
             default_tab_id=default_tab_id,
+            default_navigate_home=default_navigate_home,
             tab_wait=args.tab_wait,
             first_content_timeout_ms=first_content_ms,
             max_duration_ms=max_duration_ms,
@@ -643,10 +670,19 @@ def run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         if default_mode == "by_id":
-            print(
-                f"[daemon] default: pinned to tab id {default_tab_id}",
-                file=sys.stderr,
-            )
+            if default_navigate_home:
+                print(
+                    f"[daemon] default: pinned to tab id "
+                    f"{default_tab_id} (navigated to site stock URL "
+                    f"before each request)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[daemon] default: pinned to tab id "
+                    f"{default_tab_id}",
+                    file=sys.stderr,
+                )
         elif default_mode == "new" and default_container:
             print(
                 f"[daemon] default: new tab in container: "

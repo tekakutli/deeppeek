@@ -51,6 +51,20 @@ older bridge stays compatible; unknown `mode` values raise
 BridgeError → HTTP 400, matching the invalid-request shape clients
 already retry-avoid.
 
+`mode: "by_id"` may additionally carry `"navigate_home": true`,
+which tells the bridge to navigate the pinned tab to the site's
+stock chat URL (`chat.deepseek.com/` for DeepSeek,
+`gemini.google.com/app` for Gemini — derived from the request's
+`model` field via `resolve_model()`).  The extension reloads with
+`bypassCache` when the tab is already at the stock URL.  This backs
+the CLI's `--fresh-tab-by TAB_ID` flag and the equivalent
+`deeppeek.tab.navigate_home` field from `deeppeek answer` /
+`deeppeek editor`.  The bridge validates this: `navigate_home` is
+honoured only when `mode == "by_id"`; any other mode combination is
+a BridgeError → HTTP 400.  (The CLI's `--fresh-tab-by` is also
+mutually exclusive with `--reuse-tab`, `--reuse-tab-in`,
+`--reuse-tab-by`, `--container`, and `--container-id`.)
+
 Probe short-circuit (2026-11-23)
 --------------------------------
 A caller that only wants to confirm reachability — the LLM client's
@@ -67,7 +81,8 @@ Active-tab query (2026-11-24)
 (not part of the OpenAI surface) that asks the extension which
 supported chat tab is currently focused.  Backs
 `deeppeek daemon --which-tab`, whose output feeds
-`--reuse-tab-by TAB_ID`.  Returns the extension's reply verbatim:
+`--reuse-tab-by TAB_ID` and `--fresh-tab-by TAB_ID`.  Returns the
+extension's reply verbatim:
 `{"success": bool, "tab_id": int|None, "url": str, "reason": str,
 "candidates": [...]}`.  Never opens, submits to, or mutates any tab.
 """

@@ -8,6 +8,9 @@ targets:
     --reuse-tab             reuse whichever tab is focused
     --reuse-tab-in NAME     reuse-or-open a tab in container NAME
     --reuse-tab-by TAB_ID   pin to this exact tab id
+    --fresh-tab-by TAB_ID   pin to this exact tab id and navigate it
+                            to the site's stock URL (fresh chat
+                            context) before submitting
     --container NAME        new tab in container NAME
     --container-id ID       new tab in raw cookieStoreId ID
 
@@ -22,11 +25,13 @@ daemon; the daemon maps the model name to a site via
 `daemon/models.py` `resolve_model()`.  See the daemon's `--site` for
 the fallback used when a model name is not in the registry.
 
-`--reuse-tab-by` complements `deeppeek daemon --which-tab`, which
-prints the id of the currently-focused chat tab.  Scriptable:
+`--reuse-tab-by` and `--fresh-tab-by` complement
+`deeppeek daemon --which-tab`, which prints the id of the
+currently-focused chat tab.  Scriptable:
 
     TAB=$(deeppeek daemon --which-tab)
     deeppeek answer --reuse-tab-by "$TAB" --model gemini_model "hi"
+    deeppeek answer --fresh-tab-by "$TAB" --model gemini_model "hi"
 
 Tab hints only take effect when `--url` points at the deeppeek
 daemon.  Intermediaries (llama-swap etc.) must preserve the
@@ -58,22 +63,37 @@ def register_tab_flags(p):
              "`deeppeek daemon --which-tab`).  Skips open-tab "
              "entirely, so it works across container lines — the "
              "tab's container is whatever it already is.  Mutually "
-             "exclusive with --reuse-tab, --reuse-tab-in, --container, "
-             "and --container-id.  The id is only valid while that "
-             "tab remains open.",
+             "exclusive with --reuse-tab, --reuse-tab-in, "
+             "--fresh-tab-by, --container, and --container-id.  The "
+             "id is only valid while that tab remains open.",
+    )
+    mode_group.add_argument(
+        "--fresh-tab-by", type=int, default=None, metavar="TAB_ID",
+        help="Pin to this exact browser tab id AND first navigate "
+             "that tab to the site's stock chat URL "
+             "(`chat.deepseek.com/` for DeepSeek, "
+             "`gemini.google.com/app` for Gemini — derived from "
+             "`--model`) before submitting.  The daemon reloads "
+             "with bypassCache when the tab is already at the stock "
+             "URL, so each request gets a genuinely fresh "
+             "conversation.  Identical tab targeting to "
+             "--reuse-tab-by.  Mutually exclusive with --reuse-tab, "
+             "--reuse-tab-in, --reuse-tab-by, --container, and "
+             "--container-id.  The id is only valid while that tab "
+             "remains open.",
     )
     p.add_argument(
         "--container", default=None, metavar="NAME",
         help="Open a new tab in the named Firefox/Zen container.  "
              "Mutually exclusive with --container-id, --reuse-tab, "
-             "--reuse-tab-in, and --reuse-tab-by.",
+             "--reuse-tab-in, --reuse-tab-by, and --fresh-tab-by.",
     )
     p.add_argument(
         "--container-id", default=None, metavar="ID",
         help="Open a new tab in the container with this raw "
              "cookieStoreId (e.g. 'firefox-container-3').  "
              "Mutually exclusive with --container, --reuse-tab, "
-             "--reuse-tab-in, and --reuse-tab-by.",
+             "--reuse-tab-in, --reuse-tab-by, and --fresh-tab-by.",
     )
 
 
@@ -88,6 +108,15 @@ def build_tab_hints(args):
 
     Both commands call this before any network work, so bad
     combinations fail fast without opening tabs or binding ports.
+
+    `--fresh-tab-by` produces `{"mode": "by_id", "tab_id": N,
+    "navigate_home": true}`; `--reuse-tab-by` produces the same
+    shape with `"navigate_home": false`.  Emitting `navigate_home`
+    explicitly for both `by_id` variants matters: without it, a
+    daemon launched with `--fresh-tab-by X` (default_navigate_home=
+    True) would silently navigate a different tab that a caller
+    pinned with `--reuse-tab-by Y`, because `_resolve_tab_options`
+    only overrides keys the request actually contains.
     """
     def _err(msg: str):
         print(f"error: {msg}", file=sys.stderr)
@@ -96,12 +125,21 @@ def build_tab_hints(args):
     if args.container and args.container_id:
         _err("--container and --container-id are mutually exclusive")
 
+    if args.fresh_tab_by is not None:
+        if args.container or args.container_id:
+            _err("--fresh-tab-by cannot be combined with --container "
+                 "or --container-id (the target tab already has its "
+                 "own container)")
+        return {"mode": "by_id", "tab_id": args.fresh_tab_by,
+                "navigate_home": True}
+
     if args.reuse_tab_by is not None:
         if args.container or args.container_id:
             _err("--reuse-tab-by cannot be combined with --container "
                  "or --container-id (the target tab already has its "
                  "own container)")
-        return {"mode": "by_id", "tab_id": args.reuse_tab_by}
+        return {"mode": "by_id", "tab_id": args.reuse_tab_by,
+                "navigate_home": False}
 
     if args.reuse_tab:
         if args.container or args.container_id:
