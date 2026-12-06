@@ -24,14 +24,24 @@
 //      current usage — via `tabs.update({url})` (or
 //      `tabs.reload({bypassCache: true})` if the tab is already
 //      there), then waits for `status: "complete"` on the target
-//      host.  Backs the CLI's `--fresh-tab-by TAB_ID` flag and the
-//      per-request `tab.navigate_home: true` body field.  Identical
-//      tab targeting to bind-tab, plus a fresh-chat navigation
-//      before the daemon submits — gives each request a clean
-//      conversation context even when the tab is being shared with
-//      a human or a prior request.
+//      host.  Backs the CLI's `--fresh-tab-by TAB_ID` and
+//      `--fresh-tab-by-name NAME` flags (and the per-request
+//      `tab.navigate_home: true` body field).
 //
-//   4. Expose `_targetTab(data)` — used by every composer handler
+//   4. Handle the `assign-tab-name` and `resolve-tab-name` SSE
+//      events (added 2026-12-05).  `assign-tab-name` binds a
+//      user-chosen string to the currently-focused supported chat
+//      tab; `resolve-tab-name` looks that string back up and
+//      returns the current numeric tab id.  Together they back the
+//      CLI's `--which-tab-gets-name NAME`, `--reuse-tab-by-name
+//      NAME`, and `--fresh-tab-by-name NAME` flags.
+//
+//      The name→tab_id map lives in module-level Maps below.  It is
+//      in-memory only — cleared on Firefox restart (by design), and
+//      freed automatically when the named tab closes (see
+//      `tabs.onRemoved` at the bottom).
+//
+//   5. Expose `_targetTab(data)` — used by every composer handler
 //      (attach / type / enter / clear) and the read handlers
 //      (watch / extract / retry-last / extract-attachments).  The
 //      helper preserves backward compatibility: if `data.tab_id` is
@@ -258,11 +268,11 @@ async function handleGetActiveTab(data, port) {
 // navigate-tab — navigate the pinned tab to a given URL and wait for
 // it to finish loading.
 //
-// Backs the daemon's `--fresh-tab-by TAB_ID` (and per-request
-// `tab.navigate_home: true`).  The daemon passes the target URL —
-// `SITES[site]` from `daemon/bridge.py`, derived from the request's
-// `model` field — so this handler doesn't need to know about chat
-// sites itself.
+// Backs the daemon's `--fresh-tab-by TAB_ID` / `--fresh-tab-by-name
+// NAME` (and per-request `tab.navigate_home: true`).  The daemon
+// passes the target URL — `SITES[site]` from `daemon/bridge.py`,
+// derived from the request's `model` field — so this handler doesn't
+// need to know about chat sites itself.
 //
 // Uses `tabs.update({url})` when the tab is elsewhere, and
 // `tabs.reload({bypassCache: true})` when it's already at the stock
@@ -422,6 +432,186 @@ function navigateTabAndWait(tabId, targetUrl, timeoutMs) {
     });
   });
 }
+
+// ---- tab names (in-memory, Firefox-lifetime) ----------------------
+//
+// Maps a user-chosen string name to a tab id.  Populated by the
+// `assign-tab-name` SSE event (backing `deeppeek daemon
+// --which-tab-gets-name NAME`); consumed by the `resolve-tab-name`
+// SSE event (backing `--reuse-tab-by-name NAME` /
+// `--fresh-tab-by-name NAME`).
+//
+// Lives in module scope, not storage.local — the user explicitly
+// wants this to survive only as long as Firefox does.  Restarting
+// the browser clears the map, and tabs.onRemoved (below) frees a
+// name as soon as its tab closes.
+//
+// If Firefox ever suspends the background page (MV3 event pages),
+// the map is also cleared; users re-run `--which-tab-gets-name` to
+// re-establish names.  `storage.session` would survive suspension,
+// but the rest of this extension already relies on module state
+// (`connections`, `activePorts`, etc.), so we match that pattern.
+const _tabNames = new Map();     // name -> tab_id
+const _tabIdsToName = new Map(); // tab_id -> name
+
+async function handleAssignTabName(data, port) {
+  const batchId = data.batch_id;
+  const tag = `[${port}]`;
+  const name = (data.name || "").trim();
+
+  if (!name) {
+    await postAck(port, {
+      __ack: "assign-tab-name", batch_id: batchId,
+      result: { success: false, reason: "name required" },
+    });
+    return;
+  }
+
+  // Target tab: explicit tab_id if given, else focused supported
+  // tab.  (The CLI never passes tab_id — it wants the focused tab —
+  // but the field is honoured here for callers that want to name a
+  // specific tab programmatically.)
+  let tab = null;
+  if (data.tab_id != null) {
+    try {
+      tab = await browser.tabs.get(data.tab_id);
+    } catch (_) {
+      tab = null;
+    }
+  } else {
+    try {
+      const [t] = await browser.tabs.query({
+        active: true, currentWindow: true,
+      });
+      if (isSupportedTab(t)) tab = t;
+    } catch (_) {}
+  }
+
+  if (!tab || !isSupportedTab(tab)) {
+    await postAck(port, {
+      __ack: "assign-tab-name", batch_id: batchId,
+      result: { success: false,
+                reason: "no focused supported chat tab" },
+    });
+    return;
+  }
+
+  // Collisions with a *different* tab are an error — the user must
+  // pick a fresh name or close the other tab.  Same-tab re-naming
+  // is fine (idempotent, and lets the user rename a tab in place).
+  const existingId = _tabNames.get(name);
+  if (existingId != null && existingId !== tab.id) {
+    await postAck(port, {
+      __ack: "assign-tab-name", batch_id: batchId,
+      result: {
+        success: false,
+        reason: `name ${JSON.stringify(name)} already assigned to ` +
+                `tab ${existingId}; close that tab or pick a ` +
+                `different name`,
+        existing_tab_id: existingId,
+      },
+    });
+    return;
+  }
+
+  // Drop any previous binding this tab had under a different name.
+  const prevName = _tabIdsToName.get(tab.id);
+  if (prevName && prevName !== name) {
+    _tabNames.delete(prevName);
+  }
+  _tabNames.set(name, tab.id);
+  _tabIdsToName.set(tab.id, name);
+
+  const result = {
+    success: true,
+    name,
+    tab_id: tab.id,
+    url: tab.url,
+    title: tab.title || null,
+    cookie_store_id: tab.cookieStoreId || null,
+  };
+  console.log(`DSX:${tag} assign-tab-name result:`, result);
+  await postAck(port, {
+    __ack: "assign-tab-name", batch_id: batchId, result,
+  });
+}
+
+async function handleResolveTabName(data, port) {
+  const batchId = data.batch_id;
+  const tag = `[${port}]`;
+  const name = (data.name || "").trim();
+
+  if (!name) {
+    await postAck(port, {
+      __ack: "resolve-tab-name", batch_id: batchId,
+      result: { success: false, reason: "name required" },
+    });
+    return;
+  }
+
+  const tabId = _tabNames.get(name);
+  if (tabId == null) {
+    await postAck(port, {
+      __ack: "resolve-tab-name", batch_id: batchId,
+      result: {
+        success: false,
+        reason: `no tab named ${JSON.stringify(name)}.  Run ` +
+                `\`deeppeek daemon --which-tab-gets-name ` +
+                `${name}\` while the target tab is focused, ` +
+                `then retry.`,
+        known_names: Array.from(_tabNames.keys()),
+      },
+    });
+    return;
+  }
+
+  // Verify the tab still exists and is still a supported chat.  If
+  // it was closed or navigated away (user typed a different URL),
+  // free the name and report the failure.
+  let tab = null;
+  try {
+    tab = await browser.tabs.get(tabId);
+  } catch (_) {
+    tab = null;
+  }
+  if (!tab || !isSupportedTab(tab)) {
+    _tabNames.delete(name);
+    _tabIdsToName.delete(tabId);
+    await postAck(port, {
+      __ack: "resolve-tab-name", batch_id: batchId,
+      result: {
+        success: false,
+        reason: `tab named ${JSON.stringify(name)} was closed or ` +
+                `navigated away`,
+      },
+    });
+    return;
+  }
+
+  const result = {
+    success: true,
+    name,
+    tab_id: tab.id,
+    url: tab.url,
+    title: tab.title || null,
+    cookie_store_id: tab.cookieStoreId || null,
+  };
+  console.log(`DSX:${tag} resolve-tab-name result:`, result);
+  await postAck(port, {
+    __ack: "resolve-tab-name", batch_id: batchId, result,
+  });
+}
+
+// Free names when their tabs close.  Called for any tab close, not
+// just ones we're tracking, so it's a cheap O(1) lookup for
+// untracked tabs (both maps miss → no-op).
+browser.tabs.onRemoved.addListener((tabId) => {
+  const name = _tabIdsToName.get(tabId);
+  if (name != null) {
+    _tabNames.delete(name);
+    _tabIdsToName.delete(tabId);
+  }
+});
 
 // bind-composer runs in the CONTENT SCRIPT (this handler just
 // forwards).  Same pattern as attach/type/enter: pick the target

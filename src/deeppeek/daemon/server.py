@@ -59,11 +59,20 @@ stock chat URL (`chat.deepseek.com/` for DeepSeek,
 `bypassCache` when the tab is already at the stock URL.  This backs
 the CLI's `--fresh-tab-by TAB_ID` flag and the equivalent
 `deeppeek.tab.navigate_home` field from `deeppeek answer` /
-`deeppeek editor`.  The bridge validates this: `navigate_home` is
-honoured only when `mode == "by_id"`; any other mode combination is
-a BridgeError → HTTP 400.  (The CLI's `--fresh-tab-by` is also
-mutually exclusive with `--reuse-tab`, `--reuse-tab-in`,
-`--reuse-tab-by`, `--container`, and `--container-id`.)
+`deeppeek editor`.
+
+`mode: "by_name"` (added 2026-12-05) is the string-name analog of
+`by_id`: the request carries `"tab_name": "..."` instead of
+`"tab_id": N`, and the bridge resolves the name to a tab id at
+request time via the extension's `resolve-tab-name` SSE event.
+Backs `--reuse-tab-by-name NAME` / `--fresh-tab-by-name NAME` (and
+the corresponding `deeppeek.tab.tab_name` field from
+`deeppeek answer` / `deeppeek editor`).  `navigate_home: true` on a
+`by_name` tab works exactly as it does on `by_id`.
+
+The bridge validates this: `navigate_home` is honoured only when
+`mode` is `"by_id"` or `"by_name"`; any other mode combination is a
+BridgeError → HTTP 400.
 
 Model fallback (2026-12-04)
 ---------------------------
@@ -104,6 +113,18 @@ supported chat tab is currently focused.  Backs
 extension's reply verbatim:
 `{"success": bool, "tab_id": int|None, "url": str, "reason": str,
 "candidates": [...]}`.  Never opens, submits to, or mutates any tab.
+
+Assign-tab-name (2026-12-05)
+----------------------------
+`POST /deeppeek/assign-tab-name` with `{"name": "..."}` assigns the
+given string name to the currently-focused supported chat tab.
+Backs `deeppeek daemon --which-tab-gets-name NAME` and feeds the
+`--reuse-tab-by-name NAME` / `--fresh-tab-by-name NAME` flags.
+Returns the extension's reply verbatim:
+`{"success": bool, "name": str, "tab_id": int, "url": str, ...}`
+or `{"success": false, "reason": str, "existing_tab_id": int?}`.
+Never submits to or navigates any tab.  Companion to the read-only
+`GET /deeppeek/active-tab` query above.
 """
 import json
 import queue
@@ -134,10 +155,14 @@ class OpenAIHandler(BaseHTTPRequestHandler):
     # ---- HTTP verbs ------------------------------------------------
 
     def do_POST(self):
-        if self.path != "/v1/chat/completions":
+        if self.path == "/v1/chat/completions":
+            self._handle_chat_completions()
+        elif self.path == "/deeppeek/assign-tab-name":
+            self._handle_assign_tab_name()
+        else:
             self._json(404, _error("not found", "invalid_request_error"))
-            return
 
+    def _handle_chat_completions(self):
         length = int(self.headers.get("Content-Length", "0"))
         try:
             req = json.loads(self.rfile.read(length) or b"{}")
@@ -215,6 +240,39 @@ class OpenAIHandler(BaseHTTPRequestHandler):
             self._json(504, _error(str(e), "timeout"))
         except Exception as e:
             self._json(500, _error(str(e), "server_error"))
+
+    def _handle_assign_tab_name(self):
+        """Assign a string name to the currently-focused chat tab.
+
+        Backs `deeppeek daemon --which-tab-gets-name NAME` and the
+        CLI's ephemeral fallback.  The name→tab_id map lives in the
+        extension's background script (in-memory, freed on tab
+        close and on Firefox restart).
+        """
+        length = int(self.headers.get("Content-Length", "0"))
+        try:
+            req = json.loads(self.rfile.read(length) or b"{}")
+        except json.JSONDecodeError as e:
+            self._json(400, _error(f"bad json: {e}",
+                                   "invalid_request_error"))
+            return
+        name = (req.get("name") or "").strip()
+        if not name:
+            self._json(400, _error("name is required",
+                                   "invalid_request_error"))
+            return
+        try:
+            result = self.bridge.assign_tab_name(name)
+        except BridgeError as e:
+            self._json(400, _error(str(e), "invalid_request_error"))
+            return
+        except Exception as e:
+            self._json(500, _error(str(e), "server_error"))
+            return
+        # Pass the extension's reply through verbatim.  Logical
+        # failures (no focused tab, name collision) are HTTP 200
+        # with `success: false` — they are not protocol errors.
+        self._json(200, result)
 
     def do_GET(self):
         if self.path == "/v1/models":

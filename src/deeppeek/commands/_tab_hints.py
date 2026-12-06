@@ -8,34 +8,47 @@ targets:
     --reuse-tab             reuse whichever tab is focused
     --reuse-tab-in NAME     reuse-or-open a tab in container NAME
     --reuse-tab-by TAB_ID   pin to this exact tab id
-    --fresh-tab-by TAB_ID   pin to this exact tab id and navigate it
-                            to the site's stock URL (fresh chat
-                            context) before submitting
+    --reuse-tab-by-name NAME
+                            pin to the tab named NAME (as assigned
+                            by `deeppeek daemon --which-tab-gets-name
+                            NAME`); the name->tab_id resolution
+                            happens in the extension at request time
+    --fresh-tab-by TAB_ID   pin to this exact tab id AND navigate it
+                            to the site's stock URL before submitting
+    --fresh-tab-by-name NAME
+                            pin to the tab named NAME AND navigate it
+                            to the site's stock URL before submitting
     --container NAME        new tab in container NAME
     --container-id ID       new tab in raw cookieStoreId ID
 
 Site selection is not a tab hint.  The `--model` value determines
 which web chat site the daemon targets:
 
-    --model deeppeek    → DeepSeek (chat.deepseek.com)
+    --model deepseek    → DeepSeek (chat.deepseek.com)
     --model gemini      → Gemini (gemini.google.com)
 
-Canonical names are defined in `daemon/models.py` `REGISTRY`; legacy
-aliases (`deeppeek_model`, `gemini_model`, `deepseek-web`,
-`gemini-web`, `deepseek-reasoner-web`) still resolve, so existing
-scripts keep working.  `deeppeek` and `gemini` are registered as
-llama-swap peers pointing at the same deeppeek daemon (see the
-external `~/files/org/dotfiles/llama-swap/config.yaml` — that file
-is not read by deeppeek but must list matching names under `peers:`
-if you route through llama-swap).
+Canonical names are defined in `daemon/models.py` `REGISTRY`.  Both
+are registered as llama-swap peers pointing at the same deeppeek
+daemon (see the external
+`~/files/org/dotfiles/llama-swap/config.yaml` — that file is not
+read by deeppeek but must list matching names under `peers:` if you
+route through llama-swap).
 
-`--reuse-tab-by` and `--fresh-tab-by` complement
-`deeppeek daemon --which-tab`, which prints the id of the
-currently-focused chat tab.  Scriptable:
+`--reuse-tab-by`, `--fresh-tab-by`, `--reuse-tab-by-name`, and
+`--fresh-tab-by-name` complement `deeppeek daemon --which-tab` and
+`deeppeek daemon --which-tab-gets-name`, which print the id and the
+name of the currently-focused chat tab respectively.  Scriptable:
 
     TAB=$(deeppeek daemon --which-tab)
     deeppeek answer --reuse-tab-by "$TAB" --model gemini "hi"
-    deeppeek answer --fresh-tab-by "$TAB" --model gemini "hi"
+
+    NAME=$(deeppeek daemon --which-tab-gets-name work)
+    deeppeek answer --reuse-tab-by-name "$NAME" --model gemini "hi"
+
+Name-based pinning is useful when the numeric tab id changes (tab
+close + reopen, container shuffle, browser restart), but the
+extension's in-memory name map is also cleared on Firefox restart —
+so a name is stable for the lifetime of the Firefox session.
 
 Tab hints only take effect when `--url` points at the deeppeek
 daemon.  Intermediaries (llama-swap etc.) must preserve the
@@ -67,9 +80,16 @@ def register_tab_flags(p):
              "`deeppeek daemon --which-tab`).  Skips open-tab "
              "entirely, so it works across container lines — the "
              "tab's container is whatever it already is.  Mutually "
-             "exclusive with --reuse-tab, --reuse-tab-in, "
-             "--fresh-tab-by, --container, and --container-id.  The "
-             "id is only valid while that tab remains open.",
+             "exclusive with the other tab-selection flags.  The id "
+             "is only valid while that tab remains open.",
+    )
+    mode_group.add_argument(
+        "--reuse-tab-by-name", default=None, metavar="NAME",
+        help="Pin to the browser tab named NAME (as assigned by "
+             "`deeppeek daemon --which-tab-gets-name NAME`).  "
+             "String-name analog of --reuse-tab-by.  The name->tab_id "
+             "resolution happens in the extension at request time.  "
+             "Mutually exclusive with the other tab-selection flags.",
     )
     mode_group.add_argument(
         "--fresh-tab-by", type=int, default=None, metavar="TAB_ID",
@@ -81,23 +101,30 @@ def register_tab_flags(p):
              "with bypassCache when the tab is already at the stock "
              "URL, so each request gets a genuinely fresh "
              "conversation.  Identical tab targeting to "
-             "--reuse-tab-by.  Mutually exclusive with --reuse-tab, "
-             "--reuse-tab-in, --reuse-tab-by, --container, and "
-             "--container-id.  The id is only valid while that tab "
-             "remains open.",
+             "--reuse-tab-by.  Mutually exclusive with the other "
+             "tab-selection flags.",
+    )
+    mode_group.add_argument(
+        "--fresh-tab-by-name", default=None, metavar="NAME",
+        help="Pin to the browser tab named NAME AND first navigate "
+             "that tab to the site's stock chat URL before "
+             "submitting.  String-name analog of --fresh-tab-by.  "
+             "The name->tab_id resolution happens in the extension "
+             "at request time.  Mutually exclusive with the other "
+             "tab-selection flags.",
     )
     p.add_argument(
         "--container", default=None, metavar="NAME",
         help="Open a new tab in the named Firefox/Zen container.  "
-             "Mutually exclusive with --container-id, --reuse-tab, "
-             "--reuse-tab-in, --reuse-tab-by, and --fresh-tab-by.",
+             "Mutually exclusive with --container-id and every "
+             "tab-selection flag.",
     )
     p.add_argument(
         "--container-id", default=None, metavar="ID",
         help="Open a new tab in the container with this raw "
              "cookieStoreId (e.g. 'firefox-container-3').  "
-             "Mutually exclusive with --container, --reuse-tab, "
-             "--reuse-tab-in, --reuse-tab-by, and --fresh-tab-by.",
+             "Mutually exclusive with --container and every "
+             "tab-selection flag.",
     )
 
 
@@ -113,14 +140,12 @@ def build_tab_hints(args):
     Both commands call this before any network work, so bad
     combinations fail fast without opening tabs or binding ports.
 
-    `--fresh-tab-by` produces `{"mode": "by_id", "tab_id": N,
-    "navigate_home": true}`; `--reuse-tab-by` produces the same
-    shape with `"navigate_home": false`.  Emitting `navigate_home`
-    explicitly for both `by_id` variants matters: without it, a
-    daemon launched with `--fresh-tab-by X` (default_navigate_home=
-    True) would silently navigate a different tab that a caller
-    pinned with `--reuse-tab-by Y`, because `_resolve_tab_options`
-    only overrides keys the request actually contains.
+    `--fresh-tab-by-name` produces
+    `{"mode": "by_name", "tab_name": NAME, "navigate_home": true}`;
+    `--reuse-tab-by-name` produces the same shape with
+    `"navigate_home": false`.  The daemon resolves `tab_name` to a
+    concrete tab id at `_prepare_tab` time via a `resolve-tab-name`
+    SSE event.
     """
     def _err(msg: str):
         print(f"error: {msg}", file=sys.stderr)
@@ -137,12 +162,34 @@ def build_tab_hints(args):
         return {"mode": "by_id", "tab_id": args.fresh_tab_by,
                 "navigate_home": True}
 
+    if args.fresh_tab_by_name is not None:
+        if args.container or args.container_id:
+            _err("--fresh-tab-by-name cannot be combined with "
+                 "--container or --container-id (the target tab "
+                 "already has its own container)")
+        name = args.fresh_tab_by_name.strip()
+        if not name:
+            _err("--fresh-tab-by-name NAME is empty (whitespace-only)")
+        return {"mode": "by_name", "tab_name": name,
+                "navigate_home": True}
+
     if args.reuse_tab_by is not None:
         if args.container or args.container_id:
             _err("--reuse-tab-by cannot be combined with --container "
                  "or --container-id (the target tab already has its "
                  "own container)")
         return {"mode": "by_id", "tab_id": args.reuse_tab_by,
+                "navigate_home": False}
+
+    if args.reuse_tab_by_name is not None:
+        if args.container or args.container_id:
+            _err("--reuse-tab-by-name cannot be combined with "
+                 "--container or --container-id (the target tab "
+                 "already has its own container)")
+        name = args.reuse_tab_by_name.strip()
+        if not name:
+            _err("--reuse-tab-by-name NAME is empty (whitespace-only)")
+        return {"mode": "by_name", "tab_name": name,
                 "navigate_home": False}
 
     if args.reuse_tab:

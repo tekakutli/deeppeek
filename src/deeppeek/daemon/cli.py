@@ -31,16 +31,16 @@ def register(sub: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--port", type=int, default=8766,
         help="OpenAI-compatible HTTP port (default: 8766).  Also "
-             "used by --shutdown and --which-tab to locate a running "
-             "daemon.",
+             "used by --shutdown, --which-tab, and --which-tab-gets-name "
+             "to locate a running daemon.",
     )
     p.add_argument(
         "--extension-port", type=int, default=8767,
         help="extension SSE port (default: 8767).  Kept distinct from "
              "the CLI's 8765 so `deeppeek daemon` and interactive "
              "commands (`type`/`enter`/`pipe`/`capture`) can run "
-             "concurrently.  Also used by --shutdown and --which-tab "
-             "to locate a running daemon.",
+             "concurrently.  Also used by --shutdown, --which-tab, "
+             "and --which-tab-gets-name to locate a running daemon.",
     )
     p.add_argument(
         "--model", default=DEFAULT_MODEL,
@@ -57,7 +57,10 @@ def register(sub: argparse._SubParsersAction) -> None:
         help="echo every text delta the daemon streams back to the "
              "client (aider) to stdout.",
     )
-    p.add_argument(
+
+    # ---- standalone queries (mutually exclusive) -------------------
+    query_group = p.add_mutually_exclusive_group()
+    query_group.add_argument(
         "--shutdown", action="store_true",
         help="stop a running `deeppeek daemon` instance and exit.  "
              "Uses the PID files written by the running daemon (in "
@@ -68,15 +71,27 @@ def register(sub: argparse._SubParsersAction) -> None:
              "running; exits 1 only on an actual error (e.g. "
              "permission denied while signalling).",
     )
-    p.add_argument(
+    query_group.add_argument(
         "--which-tab", action="store_true",
-        help="print the id of the currently active chat tab and "
-             "exit.  Talks to a running daemon if one is up; "
+        help="print the numeric id of the currently active chat tab "
+             "and exit.  Talks to a running daemon if one is up; "
              "otherwise spins up an ephemeral instance (requires the "
              "extension to reconnect).  Bare id on stdout, details "
              "on stderr — suitable for "
              "`TAB=$(deeppeek daemon --which-tab)` and then "
              "`deeppeek daemon --reuse-tab-by \"$TAB\"`.  Cannot be "
+             "combined with tab-selection flags.",
+    )
+    query_group.add_argument(
+        "--which-tab-gets-name", default=None, metavar="NAME",
+        help="assign the string NAME to the currently active chat tab "
+             "and print NAME on stdout.  The name->tab_id binding is "
+             "kept in the extension's in-memory map (cleared on "
+             "Firefox restart, freed automatically when the tab "
+             "closes).  Companion to --reuse-tab-by-name / "
+             "--fresh-tab-by-name, which resolve NAME to a tab at "
+             "request time.  Talks to a running daemon if one is up; "
+             "otherwise spins up an ephemeral instance.  Cannot be "
              "combined with tab-selection flags.",
     )
 
@@ -100,9 +115,17 @@ def register(sub: argparse._SubParsersAction) -> None:
              "reported by `deeppeek daemon --which-tab`).  Skips "
              "open-tab entirely, so it works across container lines "
              "— the tab's container is whatever it already is.  "
-             "Mutually exclusive with --reuse-tab, --reuse-tab-in, "
-             "--fresh-tab-by, --container, and --container-id.  "
+             "Mutually exclusive with the other tab-selection flags.  "
              "The id is only valid while that tab remains open.",
+    )
+    mode_group.add_argument(
+        "--reuse-tab-by-name", default=None, metavar="NAME",
+        help="pin every request to the browser tab named NAME (as "
+             "assigned by `deeppeek daemon --which-tab-gets-name "
+             "NAME`).  String-name analog of --reuse-tab-by.  The "
+             "name->tab_id resolution happens in the extension at "
+             "request time (see daemon/bridge.py `_resolve_tab_name`). "
+             "Mutually exclusive with the other tab-selection flags.",
     )
     mode_group.add_argument(
         "--fresh-tab-by", type=int, default=None, metavar="TAB_ID",
@@ -114,25 +137,32 @@ def register(sub: argparse._SubParsersAction) -> None:
              "with bypassCache when the tab is already at the stock "
              "URL, so each request gets a genuinely fresh "
              "conversation.  Identical tab targeting to "
-             "--reuse-tab-by.  Mutually exclusive with --reuse-tab, "
-             "--reuse-tab-in, --reuse-tab-by, --container, and "
-             "--container-id.  The id is only valid while that tab "
-             "remains open.",
+             "--reuse-tab-by.  Mutually exclusive with the other "
+             "tab-selection flags.",
+    )
+    mode_group.add_argument(
+        "--fresh-tab-by-name", default=None, metavar="NAME",
+        help="pin every request to the browser tab named NAME AND "
+             "first navigate that tab to the site's stock chat URL "
+             "before submitting.  String-name analog of "
+             "--fresh-tab-by.  The name->tab_id resolution happens "
+             "in the extension at request time.  Mutually exclusive "
+             "with the other tab-selection flags.",
     )
 
     p.add_argument(
         "--container", default=None, metavar="NAME",
         help="open new chat tabs inside the Firefox/Zen "
              "Container Tab whose display name matches NAME.  "
-             "Mutually exclusive with --container-id, --reuse-tab, "
-             "--reuse-tab-in, --reuse-tab-by, and --fresh-tab-by.",
+             "Mutually exclusive with --container-id and every "
+             "tab-selection flag.",
     )
     p.add_argument(
         "--container-id", default=None, metavar="COOKIE_STORE_ID",
         help="open new chat tabs inside the container with this "
              "raw cookieStoreId (e.g. 'firefox-container-3').  "
-             "Mutually exclusive with --container, --reuse-tab, "
-             "--reuse-tab-in, --reuse-tab-by, and --fresh-tab-by.",
+             "Mutually exclusive with --container and every "
+             "tab-selection flag.",
     )
 
     p.add_argument(
@@ -183,6 +213,16 @@ def _validate_tab_args(args) -> int | None:
         print("error: --reuse-tab-in is empty (whitespace-only)",
               file=sys.stderr)
         return 3
+    if args.reuse_tab_by_name is not None and \
+            not args.reuse_tab_by_name.strip():
+        print("error: --reuse-tab-by-name NAME is empty "
+              "(whitespace-only)", file=sys.stderr)
+        return 3
+    if args.fresh_tab_by_name is not None and \
+            not args.fresh_tab_by_name.strip():
+        print("error: --fresh-tab-by-name NAME is empty "
+              "(whitespace-only)", file=sys.stderr)
+        return 3
     if ((args.container is not None or args.container_id is not None)
             and args.reuse_tab):
         print("error: --container/--container-id cannot be combined "
@@ -201,9 +241,21 @@ def _validate_tab_args(args) -> int | None:
               "--container/--container-id (the target tab already "
               "has its own container)", file=sys.stderr)
         return 3
+    if args.reuse_tab_by_name is not None and (
+            args.container is not None or args.container_id is not None):
+        print("error: --reuse-tab-by-name cannot be combined with "
+              "--container/--container-id (the target tab already "
+              "has its own container)", file=sys.stderr)
+        return 3
     if args.fresh_tab_by is not None and (
             args.container is not None or args.container_id is not None):
         print("error: --fresh-tab-by cannot be combined with "
+              "--container/--container-id (the target tab already "
+              "has its own container)", file=sys.stderr)
+        return 3
+    if args.fresh_tab_by_name is not None and (
+            args.container is not None or args.container_id is not None):
+        print("error: --fresh-tab-by-name cannot be combined with "
               "--container/--container-id (the target tab already "
               "has its own container)", file=sys.stderr)
         return 3
@@ -211,23 +263,29 @@ def _validate_tab_args(args) -> int | None:
 
 
 def _default_mode_and_scope(
-        args) -> tuple[str, str | None, str | None, int | None, bool]:
+        args) -> tuple[str, str | None, str | None,
+                       int | None, str | None, bool]:
     """Translate CLI defaults into the (mode, container,
-    container_id, tab_id, navigate_home) tuple that BrowserBridge
-    wants."""
+    container_id, tab_id, tab_name, navigate_home) tuple that
+    BrowserBridge wants."""
     if args.fresh_tab_by is not None:
-        return "by_id", None, None, args.fresh_tab_by, True
+        return "by_id", None, None, args.fresh_tab_by, None, True
+    if args.fresh_tab_by_name is not None:
+        return "by_name", None, None, None, args.fresh_tab_by_name, True
     if args.reuse_tab_by is not None:
-        return "by_id", None, None, args.reuse_tab_by, False
+        return "by_id", None, None, args.reuse_tab_by, None, False
+    if args.reuse_tab_by_name is not None:
+        return "by_name", None, None, None, args.reuse_tab_by_name, False
     if args.reuse_tab:
-        return "reuse_active", None, None, None, False
+        return "reuse_active", None, None, None, None, False
     if args.reuse_tab_in is not None:
-        return "reuse_in_container", args.reuse_tab_in, None, None, False
+        return "reuse_in_container", args.reuse_tab_in, None, None, None, \
+               False
     if args.container is not None:
-        return "new", args.container, None, None, False
+        return "new", args.container, None, None, None, False
     if args.container_id is not None:
-        return "new", None, args.container_id, None, False
-    return "new", None, None, None, False
+        return "new", None, args.container_id, None, None, False
+    return "new", None, None, None, None, False
 
 
 # ---- PID file plumbing (used by --shutdown) -------------------------
@@ -440,7 +498,7 @@ def _install_sigterm_handler() -> None:
         pass
 
 
-# ---- --which-tab ----------------------------------------------------
+# ---- --which-tab / --which-tab-gets-name ---------------------------
 
 def _report_which_tab(result: dict) -> int:
     """Render the extension's get-active-tab reply.
@@ -478,6 +536,46 @@ def _report_which_tab(result: dict) -> int:
     return 0
 
 
+def _report_which_tab_gets_name(result: dict) -> int:
+    """Render the extension's assign-tab-name reply.
+
+    Bare name on stdout so `NAME=$(deeppeek daemon
+    --which-tab-gets-name work)` works; everything else goes to
+    stderr.
+    """
+    if not result.get("success"):
+        print(
+            f"[which-tab-gets-name] "
+            f"{result.get('reason') or 'failed'}",
+            file=sys.stderr,
+        )
+        existing = result.get("existing_tab_id")
+        if existing is not None:
+            print(
+                f"[which-tab-gets-name] name already bound to "
+                f"tab_id={existing}; close that tab or pick a "
+                f"different name",
+                file=sys.stderr,
+            )
+        return 1
+    name = result.get("name")
+    if not name:
+        print(
+            "[which-tab-gets-name] extension reply had no 'name' field",
+            file=sys.stderr,
+        )
+        return 1
+    print(name)
+    print(
+        f"[which-tab-gets-name] assigned {name!r} to "
+        f"tab_id={result.get('tab_id')} "
+        f"container={result.get('cookie_store_id') or '-'} "
+        f"url={result.get('url') or '?'}",
+        file=sys.stderr,
+    )
+    return 0
+
+
 def _which_tab(args) -> int:
     """Query a running daemon over HTTP; fall back to an ephemeral
     probe if nothing is listening on --port."""
@@ -501,6 +599,51 @@ def _which_tab(args) -> int:
               file=sys.stderr)
         return 1
     return _report_which_tab(data)
+
+
+def _which_tab_gets_name(args) -> int:
+    """Assign NAME to the focused chat tab, talking to a running
+    daemon over HTTP; fall back to an ephemeral probe if nothing is
+    listening on --port."""
+    name = (args.which_tab_gets_name or "").strip()
+    if not name:
+        print(
+            "error: --which-tab-gets-name requires a non-empty NAME",
+            file=sys.stderr,
+        )
+        return 3
+
+    url = f"http://127.0.0.1:{args.port}/deeppeek/assign-tab-name"
+    body = json.dumps({"name": name}).encode()
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.load(e)
+            msg = (payload.get("error") or {}).get("message", str(e))
+        except Exception:
+            msg = str(e)
+        print(f"[which-tab-gets-name] daemon error: {msg}",
+              file=sys.stderr)
+        return 1
+    except (urllib.error.URLError, ConnectionRefusedError,
+            ConnectionResetError, OSError):
+        return _ephemeral_which_tab_gets_name(args, name)
+    except json.JSONDecodeError as e:
+        print(
+            f"[which-tab-gets-name] daemon returned malformed "
+            f"reply: {e}",
+            file=sys.stderr,
+        )
+        return 1
+    return _report_which_tab_gets_name(data)
 
 
 def _ephemeral_which_tab(args) -> int:
@@ -558,27 +701,97 @@ def _ephemeral_which_tab(args) -> int:
     return _report_which_tab(result)
 
 
+def _ephemeral_which_tab_gets_name(args, name: str) -> int:
+    """Ephemeral-probe analog of ``_ephemeral_which_tab``, but for
+    assigning a name instead of querying the active tab.
+
+    Same port-binding dance: an ephemeral ExportServer is spun up so
+    we don't collide with a running daemon.  The name assignment
+    itself is a state mutation in the extension's in-memory map, so
+    the ephemeral server shutting down after the call doesn't lose
+    anything — the map lives in the extension's background page, not
+    in the daemon.
+    """
+    try:
+        ext = ExportServer(port=args.extension_port)
+        ext.start()
+    except OSError as e:
+        print(
+            f"error: cannot bind extension port "
+            f"{args.extension_port}: {e}",
+            file=sys.stderr,
+        )
+        print(
+            "  a daemon is probably bound but not responding on the "
+            "HTTP port; try `deeppeek daemon --shutdown` first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        print(
+            f"[which-tab-gets-name] no running daemon on port "
+            f"{args.port}; starting ephemeral probe...",
+            file=sys.stderr,
+        )
+        print(
+            f"[which-tab-gets-name] waiting for extension on port "
+            f"{args.extension_port} (up to "
+            f"{args.connect_timeout:.0f}s)...",
+            file=sys.stderr,
+        )
+        if not ext.wait_for_extension(timeout=args.connect_timeout):
+            print(
+                "error: no extension connected; the browser may be "
+                "attached to another daemon, or no supported tab is "
+                "open",
+                file=sys.stderr,
+            )
+            return 1
+        bridge = BrowserBridge(ext)
+        try:
+            result = bridge.assign_tab_name(name)
+        except Exception as e:
+            print(
+                f"[which-tab-gets-name] query failed: {e}",
+                file=sys.stderr,
+            )
+            return 1
+    finally:
+        ext.stop()
+
+    return _report_which_tab_gets_name(result)
+
+
 def run(args: argparse.Namespace) -> int:
     if args.shutdown:
         # --shutdown short-circuits before tab validation: the tab
         # flags are irrelevant when we're not opening any tabs.
         return _shutdown_existing(args.port, args.extension_port)
 
-    if args.which_tab:
-        # --which-tab is a standalone query; tab-selection flags make
-        # no sense here and indicate a scripting error.
+    if args.which_tab or args.which_tab_gets_name is not None:
+        # Both are standalone queries; tab-selection flags make no
+        # sense here and indicate a scripting error.  argparse
+        # already makes --which-tab and --which-tab-gets-name
+        # mutually exclusive via the query_group; here we only
+        # reject tab/container selection flags.
         if (args.reuse_tab or args.reuse_tab_in is not None
                 or args.reuse_tab_by is not None
+                or args.reuse_tab_by_name is not None
                 or args.fresh_tab_by is not None
+                or args.fresh_tab_by_name is not None
                 or args.container is not None
                 or args.container_id is not None):
             print(
-                "error: --which-tab is a standalone query; it cannot "
-                "be combined with tab/container selection flags",
+                "error: --which-tab / --which-tab-gets-name are "
+                "standalone queries; they cannot be combined with "
+                "tab/container selection flags",
                 file=sys.stderr,
             )
             return 3
-        return _which_tab(args)
+        if args.which_tab:
+            return _which_tab(args)
+        return _which_tab_gets_name(args)
 
     rc = _validate_tab_args(args)
     if rc is not None:
@@ -641,7 +854,8 @@ def run(args: argparse.Namespace) -> int:
         )
         (default_mode, default_container,
          default_container_id, default_tab_id,
-         default_navigate_home) = _default_mode_and_scope(args)
+         default_tab_name, default_navigate_home) = \
+            _default_mode_and_scope(args)
 
         bridge = BrowserBridge(
             ext,
@@ -649,6 +863,7 @@ def run(args: argparse.Namespace) -> int:
             default_container=default_container,
             default_container_id=default_container_id,
             default_tab_id=default_tab_id,
+            default_tab_name=default_tab_name,
             default_navigate_home=default_navigate_home,
             # --model becomes the fallback site for requests whose
             # `model` field is absent or doesn't resolve to a known
@@ -689,6 +904,20 @@ def run(args: argparse.Namespace) -> int:
                 print(
                     f"[daemon] default: pinned to tab id "
                     f"{default_tab_id}",
+                    file=sys.stderr,
+                )
+        elif default_mode == "by_name":
+            if default_navigate_home:
+                print(
+                    f"[daemon] default: pinned to tab name "
+                    f"{default_tab_name!r} (navigated to site stock "
+                    f"URL before each request)",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"[daemon] default: pinned to tab name "
+                    f"{default_tab_name!r}",
                     file=sys.stderr,
                 )
         elif default_mode == "new" and default_container:
@@ -745,6 +974,11 @@ def run(args: argparse.Namespace) -> int:
               file=sys.stderr)
         print(f"[daemon]   current tab id: `deeppeek daemon --which-tab`",
               file=sys.stderr)
+        print(
+            f"[daemon]   name a tab: `deeppeek daemon "
+            f"--which-tab-gets-name NAME`",
+            file=sys.stderr,
+        )
         print("", file=sys.stderr)
 
         serve(bridge, port=args.port, print_output=args.print_output)

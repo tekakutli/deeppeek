@@ -10,6 +10,13 @@
 // Added 2026-11-26: navigate-tab event listener (backs the CLI's
 // `--fresh-tab-by TAB_ID` / per-request `tab.navigate_home: true`).
 // Handler also lives in bg-bind.js.
+//
+// Added 2026-12-05: assign-tab-name / resolve-tab-name listeners.
+// Back the CLI's name-based tab targeting: `--which-tab-gets-name
+// NAME` (assign a string name to the focused tab) and
+// `--reuse-tab-by-name NAME` / `--fresh-tab-by-name NAME` (resolve
+// that name back to a tab id at request time).  Both handlers live
+// in bg-bind.js, next to the numeric-id ones.
 function attachHandlers(es, port) {
   const tag = `[${port}]`;
 
@@ -65,6 +72,16 @@ function attachHandlers(es, port) {
     let data = {};
     try { data = JSON.parse(e.data || "{}"); } catch (_) {}
     handleNavigateTab(data, port);
+  });
+  es.addEventListener("assign-tab-name", (e) => {
+    let data = {};
+    try { data = JSON.parse(e.data || "{}"); } catch (_) {}
+    handleAssignTabName(data, port);
+  });
+  es.addEventListener("resolve-tab-name", (e) => {
+    let data = {};
+    try { data = JSON.parse(e.data || "{}"); } catch (_) {}
+    handleResolveTabName(data, port);
   });
 
   // ---- composer events ----

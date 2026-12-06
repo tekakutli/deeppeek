@@ -56,13 +56,16 @@ class BrowserBridge:
     and each `stream()` / `complete()` call may pass a `tab_options`
     dict that overrides them.  Recognised keys:
 
-        mode            "new" | "reuse_active" | "reuse_in_container" | "by_id"
-        container       str | None      (mode == "new" / "reuse_in_container")
-        container_id    str | None      (mode == "new" / "reuse_in_container")
-        tab_id          int | None      (mode == "by_id")
+        mode            "new" | "reuse_active" | "reuse_in_container"
+                        | "by_id" | "by_name"
+        container       str | None   (mode == "new" / "reuse_in_container")
+        container_id    str | None   (mode == "new" / "reuse_in_container")
+        tab_id          int | None   (mode == "by_id")
+        tab_name        str | None   (mode == "by_name")
         site            "deepseek" | "gemini"  (legacy explicit override)
-        navigate_home   bool            (mode == "by_id"; navigate tab to
-                                         the site's stock URL before submit)
+        navigate_home   bool         (mode == "by_id" / "by_name";
+                                      navigate tab to the site's stock
+                                      URL before submit)
 
     The target web chat *site* is derived from the `model` argument
     (via `daemon/models.py` `resolve_model()`), whose canonical names
@@ -81,6 +84,24 @@ class BrowserBridge:
     `deeppeek daemon --model gemini` actually route to Gemini even if
     the client sends `model: "gemini_model"` or nothing at all.
 
+    Named tabs (2026-12-05)
+    -----------------------
+    The `by_id` mode pins to a numeric tab id (via `--reuse-tab-by` /
+    `--fresh-tab-by`).  The `by_name` mode is the string-name analog:
+    the user calls `deeppeek daemon --which-tab-gets-name NAME` while
+    the target tab is focused, which asks the extension to remember
+    NAME→tab_id in its in-memory map.  Subsequent requests can then
+    pass `--reuse-tab-by-name NAME` (or `--fresh-tab-by-name NAME`)
+    and the bridge resolves NAME to the current tab id via a
+    `resolve-tab-name` SSE event at `_prepare_tab` time.  If the
+    named tab has been closed, `resolve-tab-name` fails with a clear
+    error, and the extension has already dropped the stale binding.
+
+    The name map lives in the extension's background script; it does
+    not survive a Firefox restart (by design — the user asked for an
+    in-memory mapping).  It IS freed automatically when the named tab
+    closes (`tabs.onRemoved` in `bg-bind.js`).
+
     `mode == "new"` opens a fresh tab for the resolved site (in
     `container` / `container_id` when given).  `reuse_active` targets
     whichever tab is focused (no tab id is sent).  `reuse_in_container`
@@ -88,23 +109,24 @@ class BrowserBridge:
     (matching `site`) and reuse it, opening a new one only if none
     exists — the extension honours the `reuse: "if_exists"` field of
     the `open-tab` payload.  `by_id` skips `open-tab` entirely and
-    pins to the given tab id; site is otherwise ignored in this mode
-    (the tab's URL determines its site).  With `navigate_home: true`
-    on a `by_id` tab, the extension navigates that tab to
+    pins to the given tab id; `by_name` does the same after a
+    name→id resolve.  Site is otherwise ignored in both of those
+    modes (the tab's URL determines its site), except that with
+    `navigate_home: true` the extension navigates the tab to
     `SITES[site]` (the stock chat URL — `chat.deepseek.com/` or
     `gemini.google.com/app`), waits for `status: "complete"`, and
     then the daemon submits — giving each request a fresh chat
     context even when the tab is shared with a human or a prior
-    request.  This is the one place where `site` matters under
-    `by_id`, because we need a navigation target URL.  The extension
-    reloads with `bypassCache` if the tab is already at the stock
-    URL, so a stale SPA state can't survive.
+    request.  The extension reloads with `bypassCache` if the tab is
+    already at the stock URL, so a stale SPA state can't survive.
 
     `get_active_tab()` is a read-only query used by
     `deeppeek daemon --which-tab` to discover a tab id to pass to
-    `--reuse-tab-by` / `--fresh-tab-by`.  It uses a non-blocking
-    lock so it fails fast when a completion is in flight (the two
-    would otherwise race on the shared result queue).
+    `--reuse-tab-by` / `--fresh-tab-by`.  `assign_tab_name()` is the
+    write counterpart used by `deeppeek daemon --which-tab-gets-name`
+    to bind a string name to the focused tab.  Both use a
+    non-blocking lock so they fail fast when a completion is in
+    flight (they would otherwise race on the shared result queue).
 
     Server-side error banners (quota exhaustion, rate limits, model
     unavailable, context length) are surfaced as BridgeError by
@@ -123,6 +145,7 @@ class BrowserBridge:
         default_container: str | None = None,
         default_container_id: str | None = None,
         default_tab_id: int | None = None,
+        default_tab_name: str | None = None,
         default_navigate_home: bool = False,
         default_model: str | None = None,
         tab_wait: float = TAB_WAIT_DEFAULT,
@@ -132,17 +155,23 @@ class BrowserBridge:
         first_content_timeout_ms: int = FIRST_CONTENT_TIMEOUT_MS,
     ):
         if default_mode not in (
-                "new", "reuse_active", "reuse_in_container", "by_id"):
+                "new", "reuse_active", "reuse_in_container",
+                "by_id", "by_name"):
             raise ValueError(f"unknown default_mode: {default_mode!r}")
-        if default_navigate_home and default_mode != "by_id":
+        if default_navigate_home and default_mode not in (
+                "by_id", "by_name"):
             raise ValueError(
-                f"default_navigate_home=True requires "
-                f"default_mode='by_id', got {default_mode!r}")
+                f"default_navigate_home=True requires default_mode "
+                f"in ('by_id', 'by_name'), got {default_mode!r}")
+        if default_mode == "by_name" and not default_tab_name:
+            raise ValueError(
+                "default_mode='by_name' requires default_tab_name")
         self.server = server
         self.default_mode = default_mode
         self.default_container = default_container
         self.default_container_id = default_container_id
         self.default_tab_id = default_tab_id
+        self.default_tab_name = default_tab_name
         self.default_navigate_home = default_navigate_home
         # Fallback model name for site resolution when the request's
         # `model` field is absent or doesn't resolve to a known site.
@@ -216,6 +245,39 @@ class BrowserBridge:
         finally:
             self._lock.release()
 
+    def assign_tab_name(self, name: str) -> dict:
+        """Assign `name` to the currently-focused supported chat tab.
+
+        Backs ``deeppeek daemon --which-tab-gets-name NAME``.  The
+        extension stores ``name -> tab_id`` in its in-memory map
+        (freed automatically when that tab closes; cleared on
+        Firefox restart).  Returns the extension's reply verbatim:
+
+            {"success": True,
+             "name": str,
+             "tab_id": int,
+             "url": str,
+             "title": str | None,
+             "cookie_store_id": str | None}
+
+        or, on failure (no focused supported tab, name already bound
+        to a different tab, …):
+
+            {"success": False, "reason": str, "existing_tab_id": int?}
+
+        Uses a non-blocking lock so ``--which-tab-gets-name`` fails
+        fast instead of queueing behind a long in-flight completion.
+        """
+        if not self._lock.acquire(blocking=False):
+            raise BridgeError(
+                "daemon is busy processing a chat completion; "
+                "retry --which-tab-gets-name once it's idle")
+        try:
+            return self._call("assign-tab-name", {"name": name},
+                              ack="assign-tab-name", timeout=10.0)
+        finally:
+            self._lock.release()
+
     # ---- internals -------------------------------------------------
 
     def _drain_queue(self) -> None:
@@ -255,6 +317,7 @@ class BrowserBridge:
             "container": self.default_container,
             "container_id": self.default_container_id,
             "tab_id": self.default_tab_id,
+            "tab_name": self.default_tab_name,
             "navigate_home": self.default_navigate_home,
         }
         # Layer 2: model-derived site (per-request override).
@@ -265,18 +328,20 @@ class BrowserBridge:
         # Layer 3: explicit request_opts (backward compat).
         if request_opts:
             for key in ("mode", "site", "container", "container_id",
-                        "tab_id", "navigate_home"):
+                        "tab_id", "tab_name", "navigate_home"):
                 if key in request_opts and request_opts[key] is not None:
                     opts[key] = request_opts[key]
         if opts["mode"] not in (
-                "new", "reuse_active", "reuse_in_container", "by_id"):
+                "new", "reuse_active", "reuse_in_container",
+                "by_id", "by_name"):
             raise BridgeError(f"unknown tab mode: {opts['mode']!r}")
         if opts["site"] not in SITES:
             raise BridgeError(f"unknown site: {opts['site']!r}")
-        if opts["navigate_home"] and opts["mode"] != "by_id":
+        if opts["navigate_home"] and opts["mode"] not in (
+                "by_id", "by_name"):
             raise BridgeError(
-                f"navigate_home is only valid with mode 'by_id' "
-                f"(got mode={opts['mode']!r})")
+                f"navigate_home is only valid with mode 'by_id' or "
+                f"'by_name' (got mode={opts['mode']!r})")
         return opts
 
     def _prepare_tab(self, request_opts: dict | None = None,
@@ -302,6 +367,15 @@ class BrowserBridge:
                 # `model` or `self.default_model`.  This is the one
                 # place `by_id` honours `site`, because navigation
                 # needs a concrete target URL.
+                self._navigate_home(url)
+            return
+
+        if mode == "by_name":
+            if not opts.get("tab_name"):
+                raise BridgeError(
+                    "tab mode 'by_name' requires a tab_name")
+            self._resolve_tab_name(opts["tab_name"])
+            if opts.get("navigate_home"):
                 self._navigate_home(url)
             return
 
@@ -358,15 +432,53 @@ class BrowserBridge:
         if self.tab_wait > 0:
             time.sleep(self.tab_wait)
 
+    def _resolve_tab_name(self, name: str) -> None:
+        """Ask the extension to resolve `name` to a tab id, and set
+        `self.tab_id`.
+
+        Backs the `by_name` mode (`--reuse-tab-by-name` /
+        `--fresh-tab-by-name`).  The extension owns the name map
+        (in-memory in its background script).  On failure — name
+        never assigned, or the named tab has since been closed — the
+        extension replies with `success: false` and, for the
+        "unknown name" case, a `known_names` list so the error is
+        actionable.
+        """
+        print(f"[daemon] resolving tab name {name!r}", file=sys.stderr)
+        result = self._call(
+            "resolve-tab-name",
+            {"name": name},
+            ack="resolve-tab-name",
+            timeout=10.0,
+        )
+        if not result.get("success"):
+            reason = result.get("reason") or "(no reason)"
+            known = result.get("known_names") or []
+            msg = f"tab name {name!r} not resolvable: {reason}"
+            if known:
+                msg += f"  (known names: {', '.join(map(repr, known))})"
+            raise BridgeError(msg)
+        new_tab_id = result.get("tab_id")
+        if new_tab_id is None:
+            raise BridgeError(
+                f"resolve-tab-name {name!r}: no tab_id in reply")
+        self.tab_id = int(new_tab_id)
+        print(
+            f"[daemon] resolved name {name!r} -> tab {self.tab_id} "
+            f"-> {result.get('url')}",
+            file=sys.stderr,
+        )
+
     def _navigate_home(self, url: str) -> None:
         """Ask the extension to navigate the pinned tab to `url` (the
         site's stock chat URL) and wait for the page to finish
         loading.
 
-        Backs `--fresh-tab-by TAB_ID`.  Identical tab targeting to
-        `--reuse-tab-by`, plus a `tabs.update({url})` navigation
-        (or `tabs.reload({bypassCache})` when the tab is already at
-        the stock URL) so the SPA hydrates a clean conversation view
+        Backs `--fresh-tab-by` and `--fresh-tab-by-name`.  Identical
+        tab targeting to `--reuse-tab-by` / `--reuse-tab-by-name`,
+        plus a `tabs.update({url})` navigation (or
+        `tabs.reload({bypassCache})` when the tab is already at the
+        stock URL) so the SPA hydrates a clean conversation view
         before the daemon submits.
         """
         if self.tab_id is None:
