@@ -6,7 +6,7 @@ import threading
 import time
 import uuid
 
-from .models import resolve_model
+from .models import DEFAULT_MODEL, resolve_model
 from .serialize import serialize_messages
 
 
@@ -65,11 +65,21 @@ class BrowserBridge:
                                          the site's stock URL before submit)
 
     The target web chat *site* is derived from the `model` argument
-    (via `daemon/models.py` `resolve_model()`): e.g.
-    `--model gemini_model` → Gemini, `--model deeppeek_model` (and
-    `deepseek-web` / `deepseek-reasoner-web`) → DeepSeek.  Unknown
-    models fall back to `DEFAULT_SITE`.  An explicit `site` in
-    `tab_options` still wins for backward compatibility.
+    (via `daemon/models.py` `resolve_model()`), whose canonical names
+    are `deepseek` (DeepSeek web) and `gemini` (Gemini web).  Unknown
+    models fall back to `self.default_model` (the daemon's `--model`
+    value), which itself defaults to `DEFAULT_MODEL`.  An explicit
+    `site` in `tab_options` still wins for backward compatibility.
+
+    `default_model` (added 2026-12-04): the daemon's `--model` value.
+    Previously `--model` was purely cosmetic — it only appeared in the
+    `--raw` startup banner.  When a client (aider, llama-swap peer,
+    raw curl) sends a `model` field that doesn't resolve to a known
+    site — including a stale name left over from an old registry, or
+    no model field at all — the bridge now falls back to
+    `default_model`'s site instead of `DEFAULT_SITE`.  This makes
+    `deeppeek daemon --model gemini` actually route to Gemini even if
+    the client sends `model: "gemini_model"` or nothing at all.
 
     `mode == "new"` opens a fresh tab for the resolved site (in
     `container` / `container_id` when given).  `reuse_active` targets
@@ -114,6 +124,7 @@ class BrowserBridge:
         default_container_id: str | None = None,
         default_tab_id: int | None = None,
         default_navigate_home: bool = False,
+        default_model: str | None = None,
         tab_wait: float = TAB_WAIT_DEFAULT,
         poll_interval_ms: int = 300,
         settle_ticks: int = 5,
@@ -133,6 +144,9 @@ class BrowserBridge:
         self.default_container_id = default_container_id
         self.default_tab_id = default_tab_id
         self.default_navigate_home = default_navigate_home
+        # Fallback model name for site resolution when the request's
+        # `model` field is absent or doesn't resolve to a known site.
+        self.default_model = default_model or DEFAULT_MODEL
         self.tab_wait = tab_wait
         self.poll_interval_ms = poll_interval_ms
         self.settle_ticks = settle_ticks
@@ -218,19 +232,32 @@ class BrowserBridge:
         daemon defaults.
 
         Priority (lowest to highest):
-            1. `DEFAULT_SITE` fallback
-            2. `model`'s spec.site (via `resolve_model`)
-            3. `request_opts["site"]` (legacy explicit override)
+            1. `self.default_model`'s site (the daemon's `--model`),
+               falling back to `DEFAULT_SITE` if that also doesn't
+               resolve.
+            2. `model`'s spec.site (via `resolve_model`), when the
+               request carries a model that resolves to a known site.
+            3. `request_opts["site"]` (legacy explicit override).
+
+        Layer 1 (added 2026-12-04) is what makes `--model` actually
+        matter: a request with no `model` field, or with a model name
+        that doesn't resolve (e.g. a stale llama-swap peer name),
+        falls back to the daemon's `--model` instead of the hard-coded
+        `DEFAULT_SITE`.
         """
+        # Layer 1: daemon's --model site (defaults to DEFAULT_MODEL
+        # if --model was never passed, which itself has a site).
+        default_spec = resolve_model(self.default_model)
+        initial_site = default_spec.site or DEFAULT_SITE
         opts = {
             "mode": self.default_mode,
-            "site": DEFAULT_SITE,
+            "site": initial_site,
             "container": self.default_container,
             "container_id": self.default_container_id,
             "tab_id": self.default_tab_id,
             "navigate_home": self.default_navigate_home,
         }
-        # Layer 2: model-derived site.
+        # Layer 2: model-derived site (per-request override).
         if model:
             spec = resolve_model(model)
             if spec.site is not None:
@@ -272,7 +299,7 @@ class BrowserBridge:
                   file=sys.stderr)
             if opts.get("navigate_home"):
                 # `url` here is SITES[site] for the site resolved from
-                # `model` (or the daemon default).  This is the one
+                # `model` or `self.default_model`.  This is the one
                 # place `by_id` honours `site`, because navigation
                 # needs a concrete target URL.
                 self._navigate_home(url)
@@ -340,9 +367,7 @@ class BrowserBridge:
         `--reuse-tab-by`, plus a `tabs.update({url})` navigation
         (or `tabs.reload({bypassCache})` when the tab is already at
         the stock URL) so the SPA hydrates a clean conversation view
-        before the daemon submits.  Used by callers who want a
-        fresh conversation context even when the tab has prior
-        history.
+        before the daemon submits.
         """
         if self.tab_id is None:
             raise BridgeError("cannot navigate: no tab pinned")
@@ -367,9 +392,6 @@ class BrowserBridge:
         if result.get("reason"):
             detail += f"  ({result['reason']})"
         print(detail, file=sys.stderr)
-        # Mirror the tab_wait sleep the `new` path uses, so a
-        # navigated SPA has a moment to hydrate its composer before
-        # submit retries kick in.
         if self.tab_wait > 0:
             time.sleep(self.tab_wait)
 
@@ -475,12 +497,12 @@ class BrowserBridge:
             elif ack == "watch-done":
                 reason = msg.get("reason")
 
-                # NEW: structured error from the extension's
-                # error-banner detector (injected-error-patterns.js).
-                # Checked BEFORE the total==0 branch: if stale content
-                # was emitted before the banner appeared, we still
-                # want to surface the error (an error always wins over
-                # a partial reply).
+                # Structured error from the extension's error-banner
+                # detector (injected-error-patterns.js).  Checked
+                # BEFORE the total==0 branch: if stale content was
+                # emitted before the banner appeared, we still want
+                # to surface the error (an error always wins over a
+                # partial reply).
                 error = msg.get("error")
                 if error:
                     err_cat = error.get("category", "unknown")

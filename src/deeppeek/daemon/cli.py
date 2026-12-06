@@ -45,7 +45,11 @@ def register(sub: argparse._SubParsersAction) -> None:
     p.add_argument(
         "--model", default=DEFAULT_MODEL,
         help=f"target model name / site routing key (default: "
-             f"{DEFAULT_MODEL}).",
+             f"{DEFAULT_MODEL!r}).  Canonical names are defined in "
+             f"`daemon/models.py` REGISTRY — `deepseek` (DeepSeek "
+             f"web) and `gemini` (Gemini web).  This is also the "
+             f"fallback site for requests whose `model` field is "
+             f"absent or doesn't resolve to a known site.",
     )
     register_raw_flags(p)
     p.add_argument(
@@ -191,9 +195,6 @@ def _validate_tab_args(args) -> int | None:
         print("error: --reuse-tab-in and --container/--container-id "
               "are mutually exclusive", file=sys.stderr)
         return 3
-    # argparse already excludes --reuse-tab-by / --fresh-tab-by vs
-    # --reuse-tab / --reuse-tab-in via mode_group; it does NOT know
-    # about the container flags, so enforce that here.
     if args.reuse_tab_by is not None and (
             args.container is not None or args.container_id is not None):
         print("error: --reuse-tab-by cannot be combined with "
@@ -649,6 +650,13 @@ def run(args: argparse.Namespace) -> int:
             default_container_id=default_container_id,
             default_tab_id=default_tab_id,
             default_navigate_home=default_navigate_home,
+            # --model becomes the fallback site for requests whose
+            # `model` field is absent or doesn't resolve to a known
+            # site.  Without this, `--model gemini` was purely
+            # cosmetic (only the raw-mode banner used it) and
+            # `_resolve_tab_options` fell back to DEFAULT_SITE,
+            # silently routing stale model names to DeepSeek.
+            default_model=args.model,
             tab_wait=args.tab_wait,
             first_content_timeout_ms=first_content_ms,
             max_duration_ms=max_duration_ms,
@@ -730,7 +738,7 @@ def run(args: argparse.Namespace) -> int:
         print(f"[daemon]   export OPENAI_API_BASE={base}", file=sys.stderr)
         print(f"[daemon]   export OPENAI_API_KEY=dummy", file=sys.stderr)
         print(
-            "[daemon]   aider --model openai/deepseek-web",
+            f"[daemon]   aider --model openai/{DEFAULT_MODEL}",
             file=sys.stderr,
         )
         print(f"[daemon]   stop with `deeppeek daemon --shutdown`",

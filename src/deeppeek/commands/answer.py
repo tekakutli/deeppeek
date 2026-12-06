@@ -44,19 +44,21 @@ or opens a browser tab.  Intermediaries like llama-swap must preserve
 the `deeppeek` body field for hints to reach the daemon.
 
 The target web chat *site* is selected via `--model`, not a separate
-flag:
+flag.  Canonical names live in `daemon/models.py`:
 
-    deeppeek answer --model gemini_model "summarize this"
-    deeppeek answer --model deeppeek_model "summarize this"
+    deeppeek answer --model gemini   "summarize this"
+    deeppeek answer --model deeppeek "summarize this"
 
-`gemini_model` and `deeppeek_model` must both be registered in
-llama-swap as peers pointing at the deeppeek daemon (see
-`llama-swap/config.yaml` `peers:`).  The daemon maps the model name
-to a site via `daemon/models.py` `resolve_model()`.
+Legacy aliases `gemini_model` and `deeppeek_model` (and
+`deepseek-web` / `gemini-web`) still resolve, so existing commands
+keep working.  If you route through llama-swap, its
+`~/files/org/dotfiles/llama-swap/config.yaml` must list the same name
+under `peers:` — llama-swap forwards the body verbatim, and the
+daemon resolves `model` via `daemon/models.py` `resolve_model()`.
 
 Example (pin to a container):
 
-    deeppeek answer --model gemini_model --container work "summarize this"
+    deeppeek answer --model gemini --container work "summarize this"
 
 See `_tab_hints.py` (or `--help`) for the full catalog of tab-hint
 flags and examples.
@@ -91,10 +93,12 @@ def register(sub):
     p.add_argument("--url", default=DEFAULT_LLM_URL)
     p.add_argument(
         "--model", default=DEFAULT_LLM_MODEL,
-        help="LLM model name (also the llama-swap routing key).  "
-             "When pointing at the deeppeek daemon, `gemini_model` "
-             "selects the Gemini web chat and `deeppeek_model` the "
-             "DeepSeek web chat.",
+        help=f"LLM model name (also the llama-swap routing key).  "
+             f"Default: {DEFAULT_LLM_MODEL!r}.  Canonical deeppeek "
+             f"names are `deeppeek` (DeepSeek web) and `gemini` "
+             f"(Gemini web) — defined in `daemon/models.py` "
+             f"`REGISTRY`; legacy aliases `deeppeek_model` and "
+             f"`gemini_model` still resolve.",
     )
     p.add_argument("--timeout", type=int, default=DEFAULT_LLM_TIMEOUT)
     p.add_argument("--max-tokens", type=int, default=512)

@@ -9,6 +9,31 @@ The default constants live here so a caller that omits `url` /
 `model` / `timeout` still gets something sensible.  Change them in
 this file if your local server's defaults differ.
 
+Model-name namespace (2026-12-04)
+---------------------------------
+`DEFAULT_LLM_MODEL` is a *llama-swap model name* — it must match an
+entry in llama-swap's `models:` block in
+`~/files/org/dotfiles/llama-swap/config.yaml`.  This is a different
+namespace from the web-chat routing keys in `daemon/models.py`
+(`"deepseek"`, `"gemini"`), which route to chat.deepseek.com /
+gemini.google.com through the deeppeek daemon.  Both namespaces
+happen to travel in the same `"model"` JSON field on the wire, but
+they target different servers and are owned by different
+components:
+
+    · DEFAULT_LLM_MODEL  →  llama-swap (localhost:6006 by default)
+    · daemon/models.py   →  deeppeek daemon (localhost:8766 by default)
+
+Do NOT unify them.  An earlier change imported `daemon/models.py`'s
+`DEFAULT_MODEL` here, which silently routed the extension's context
+menu and `deeppeek editor` to a web-chat routing key that llama-swap
+had never heard of.  Reverted 2026-12-04.
+
+Users can override this per-invocation with `--model`, and the
+extension's Options page overrides it at runtime (via
+`browser.storage.local.llmModel`, which `bg-contextmenu.js` reads
+on every click).
+
 Tab hints (2026-11-23)
 ----------------------
 `call()` accepts an optional `deeppeek_hints` dict that is merged
@@ -68,7 +93,7 @@ from typing import Optional
 
 
 # ---------------------------------------------------------------------------
-# Defaults (relocated from recover/core.py — adjust as needed)
+# Defaults
 # ---------------------------------------------------------------------------
 
 # llama-swap endpoint (see ~/files/org/dotfiles/llama-swap/config.yaml).
@@ -76,9 +101,12 @@ from typing import Optional
 # startup can block for 30–90s while the gguf mmaps and CUDA context warms.
 DEFAULT_LLM_URL = "http://localhost:6006/v1/chat/completions"
 
-# Model key from llama-swap config.yaml — must match a `models:` entry
-# exactly, not the gguf filename.
-DEFAULT_LLM_MODEL = "qwen3.5-35b-heretic-mtp-mini"
+# Model key — must match a `models:` entry in llama-swap's config.yaml
+# exactly, not the gguf filename.  This is a llama-swap model name, NOT
+# a web-chat routing key.  See "Model-name namespace" in the module
+# docstring.
+# DEFAULT_LLM_MODEL = "qwen3.5-35b-heretic-mtp-mini"
+DEFAULT_LLM_MODEL = "deepseek"
 
 # Per-call timeout in seconds.  None = no timeout — wait however long the
 # model needs for cold-start + generation.

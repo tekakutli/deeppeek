@@ -65,6 +65,25 @@ a BridgeError → HTTP 400.  (The CLI's `--fresh-tab-by` is also
 mutually exclusive with `--reuse-tab`, `--reuse-tab-in`,
 `--reuse-tab-by`, `--container`, and `--container-id`.)
 
+Model fallback (2026-12-04)
+---------------------------
+`model = req.get("model") or DEFAULT_MODEL` used to make an absent or
+unknown `model` field fall back to the module-level `DEFAULT_MODEL`
+site, which silently defeated `deeppeek daemon --model <X>`.  That
+fallback now belongs to `BrowserBridge.default_model` (set from the
+daemon's `--model`), and `do_POST` passes the raw request model
+through.  `_resolve_tab_options` uses, lowest to highest priority:
+
+    1. `bridge.default_model`'s site  (daemon's `--model`, or
+                                       `DEFAULT_MODEL` when unset)
+    2. request `model`'s resolved site (per-request override, when
+                                       the model is in `REGISTRY`)
+    3. `tab_options["site"]`          (legacy explicit override)
+
+so `--model gemini` routes to Gemini even if the client sends a name
+that no longer resolves (e.g. an old `gemini_model` peer entry) or
+omits `model` entirely.
+
 Probe short-circuit (2026-11-23)
 --------------------------------
 A caller that only wants to confirm reachability — the LLM client's
@@ -127,17 +146,30 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                                    "invalid_request_error"))
             return
 
-        model = req.get("model") or DEFAULT_MODEL
+        # IMPORTANT: do NOT fall back to DEFAULT_MODEL here.  An
+        # absent `model` field means "use the daemon's configured
+        # default" — which `BrowserBridge._resolve_tab_options` will
+        # do via `self.default_model` (set from the daemon's
+        # `--model` flag).  Falling back to DEFAULT_MODEL here would
+        # defeat that, because DEFAULT_MODEL always resolves to a
+        # concrete site and overrides the daemon's --model.
+        model = req.get("model")  # may be None
+        # Display model for response payloads / chunks.  This is what
+        # clients see in `"model": ...`, so use the actual name that
+        # routed: the request's model if present, else the daemon's
+        # `--model`, else DEFAULT_MODEL.
+        response_model = (
+            model
+            or getattr(self.bridge, "default_model", None)
+            or DEFAULT_MODEL
+        )
 
         # Probe short-circuit.  A caller that only wants to check
         # reachability sets X-Deeppeek-Probe: 1; we return a valid
         # but empty completion without touching the bridge.  The
         # body is read above, so the TCP connection drains cleanly.
-        # Unknown headers from non-deeppeek backends are ignored on
-        # their side, so nothing else in the ecosystem needs to
-        # change.
         if self.headers.get("X-Deeppeek-Probe"):
-            empty = _completion_payload(model, "", {
+            empty = _completion_payload(response_model, "", {
                 "prompt_tokens": 1,
                 "completion_tokens": 0,
                 "total_tokens": 1,
@@ -163,7 +195,7 @@ class OpenAIHandler(BaseHTTPRequestHandler):
 
         try:
             if stream:
-                self._stream_response(model, messages,
+                self._stream_response(response_model, messages,
                                       tab_options=tab_options)
             else:
                 content = self.bridge.complete(messages, model,
@@ -171,7 +203,8 @@ class OpenAIHandler(BaseHTTPRequestHandler):
                 if self.print_output:
                     print(content, flush=True)
                 usage = _usage_estimate(messages, content)
-                self._json(200, _completion_payload(model, content, usage))
+                self._json(200, _completion_payload(
+                    response_model, content, usage))
         except BridgeError as e:
             # Non-streaming path: this is still a clean 400. Retrying
             # won't help (submit blocked, model wedged, tab gone), so

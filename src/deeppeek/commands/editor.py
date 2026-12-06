@@ -62,6 +62,11 @@ In daemon mode (interactive Copy Turn), any configured tab hint
 applies to every turn — each click routes according to the same
 hint.  That's usually what you want; if it isn't, omit tab-pinning
 flags in daemon mode.
+
+Model names: `--model` selects the web chat site (see
+`daemon/models.py` REGISTRY — canonical names are `deeppeek` for
+DeepSeek web and `gemini` for Gemini web; legacy aliases
+`deeppeek_model` / `gemini_model` still resolve).
 """
 from __future__ import annotations
 
@@ -454,7 +459,14 @@ def register(sub, script_name=None):
     )
     p.add_argument("--url", default=None,
                    help="LLM URL override (default: llm.client default)")
-    p.add_argument("--model", default=DEFAULT_LLM_MODEL)
+    p.add_argument(
+        "--model", default=DEFAULT_LLM_MODEL,
+        help=f"LLM model name.  Default: {DEFAULT_LLM_MODEL!r}.  "
+             f"Canonical deeppeek names are `deeppeek` (DeepSeek "
+             f"web) and `gemini` (Gemini web) — defined in "
+             f"`daemon/models.py` REGISTRY; legacy aliases "
+             f"`deeppeek_model` and `gemini_model` still resolve.",
+    )
     p.add_argument("--llm-timeout", type=int, default=DEFAULT_LLM_TIMEOUT)
     p.add_argument("--max-tokens", type=int, default=2048)
     p.add_argument("--temperature", type=float, default=0.2)

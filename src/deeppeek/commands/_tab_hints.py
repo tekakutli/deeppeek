@@ -17,21 +17,25 @@ targets:
 Site selection is not a tab hint.  The `--model` value determines
 which web chat site the daemon targets:
 
-    --model gemini_model    → Gemini (gemini.google.com)
-    --model deeppeek_model  → DeepSeek (chat.deepseek.com)
+    --model deeppeek    → DeepSeek (chat.deepseek.com)
+    --model gemini      → Gemini (gemini.google.com)
 
-Both are registered as llama-swap peers pointing at the same deeppeek
-daemon; the daemon maps the model name to a site via
-`daemon/models.py` `resolve_model()`.  See the daemon's `--site` for
-the fallback used when a model name is not in the registry.
+Canonical names are defined in `daemon/models.py` `REGISTRY`; legacy
+aliases (`deeppeek_model`, `gemini_model`, `deepseek-web`,
+`gemini-web`, `deepseek-reasoner-web`) still resolve, so existing
+scripts keep working.  `deeppeek` and `gemini` are registered as
+llama-swap peers pointing at the same deeppeek daemon (see the
+external `~/files/org/dotfiles/llama-swap/config.yaml` — that file
+is not read by deeppeek but must list matching names under `peers:`
+if you route through llama-swap).
 
 `--reuse-tab-by` and `--fresh-tab-by` complement
 `deeppeek daemon --which-tab`, which prints the id of the
 currently-focused chat tab.  Scriptable:
 
     TAB=$(deeppeek daemon --which-tab)
-    deeppeek answer --reuse-tab-by "$TAB" --model gemini_model "hi"
-    deeppeek answer --fresh-tab-by "$TAB" --model gemini_model "hi"
+    deeppeek answer --reuse-tab-by "$TAB" --model gemini "hi"
+    deeppeek answer --fresh-tab-by "$TAB" --model gemini "hi"
 
 Tab hints only take effect when `--url` points at the deeppeek
 daemon.  Intermediaries (llama-swap etc.) must preserve the
