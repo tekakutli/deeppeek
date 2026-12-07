@@ -5,8 +5,8 @@
 ;; Author: Tekakutli <tekakutli@gmail.com>
 ;; Maintainer: Tekakutli <tekakutli@gmail.com>
 ;; Created: December 03, 2026
-;; Modified: December 05, 2026
-;; Version: 0.6.1
+;; Modified: December 06, 2026
+;; Version: 0.7.0
 ;; Keywords: comm languages tools
 ;; Homepage: https://github.com/tekakutli/deeppeek
 ;; Package-Requires: ((emacs "24.3") (gptel "0.9"))
@@ -33,7 +33,42 @@
 ;; Restarting the daemon with a different `--model' changes routing
 ;; for every gptel buffer, without any Emacs-side change.
 ;;
+;; llama-swap models (API-driven)
+;; ------------------------------
+;; llama-swap exposes an OpenAI-compatible `GET /v1/models' endpoint.
+;; Model selection is *not* done by a dedicated switch call or an
+;; environment variable — it is done by the `model' field in the JSON
+;; body of an inference request, exactly as the `curl' examples show:
+;;
+;;     curl http://localhost:6006/v1/chat/completions \
+;;          -d '{"model": "my-model", ...}'
+;;
+;; gptel already sends `gptel-model' as that field.  So the only
+;; thing Emacs needs to know is *which* model names the server
+;; offers right now — and that list is fetched from
+;; `GET /v1/models' at invocation time by `my/llama-swap-models'.
+;;
+;; The backend's `:models' slot is repopulated from that same call
+;; (`my/refresh-llama-swap-backend') whenever you switch, so adding
+;; or removing an entry in llama-swap's `config.yaml' is picked up
+;; automatically on the next `M-x my/gptel-llama-swap' or
+;; `M-x my/gptel-select' — no Emacs variable to edit, no env var to
+;; set, no restart required.
+;;
+;; Switch entry points:
+;;
+;;     M-x my/gptel-llama-swap        ; prompt from GET /v1/models
+;;     M-x my/gptel-select            ; flat menu: daemon + every swap model
+;;     (my/gptel-llama-swap 'foo)     ; programmatic override
+;;
 ;;; Code:
+
+;;; ---- configuration ----------------------------------------------
+
+(defgroup deeppeek nil
+  "gptel integration for deeppeek and llama-swap."
+  :group 'tools)
+
 
 ;;; ---- rewrite preset list ----------------------------------------
 ;;
@@ -115,8 +150,10 @@ invocation.  Edit here, re-evaluate the file, done.")
   ;; Without this require, `gptel-make-preset' would warn that the
   ;; directive variable is not bound.
   (require 'gptel-rewrite)
+  (require 'url)
+  (require 'json)
 
-  ;; ---- backends -----------------------------------------------
+  ;; ---- deeppeek backend ---------------------------------------
   (defvar my/deeppeek-backend
     (gptel-make-openai "deeppeek"
       :host "127.0.0.1:8766"
@@ -134,18 +171,87 @@ daemon's model registry, which causes the daemon to fall back to its
 `deepseek' and `gemini' are explicit overrides that force a specific
 web chat site regardless of the daemon's `--model'.")
 
-  (defvar my/llama-swap-backend
+  ;; ---- llama-swap backend (API-driven) ------------------------
+  ;;
+  ;; llama-swap selects its backend from the `model' field of each
+  ;; request body (see the `curl' examples in its README).  gptel
+  ;; already serializes `gptel-model' into that field, so the only
+  ;; thing Emacs needs is (a) a backend pointed at llama-swap and
+  ;; (b) an up-to-date list of model names to offer in the prompt.
+  ;;
+  ;; `my/llama-swap-models' fetches (b) from the documented
+  ;; `GET /v1/models' endpoint.  `my/refresh-llama-swap-backend'
+  ;; rebuilds the backend's `:models' slot from that same call
+  ;; immediately before every switch, so adding or removing a model
+  ;; in llama-swap's `config.yaml' is picked up automatically — no
+  ;; Emacs variable to edit, no environment variable to set.
+
+  (defvar my/llama-swap-host "localhost:6006"
+    "Host (host:port) of the llama-swap OpenAI-compatible API.")
+
+  (defun my/llama-swap-models ()
+    "Return the list of model symbols llama-swap currently offers.
+
+Queries `GET /v1/models' on `my/llama-swap-host' and parses the
+`id' field of each entry in the `data' array.  Returns nil when
+the server is unreachable or returns an unexpected payload."
+    (condition-case nil
+        (with-temp-buffer
+          (url-insert-file-contents
+           (format "http://%s/v1/models" my/llama-swap-host))
+          (let* ((json (json-parse-buffer :object-type 'alist))
+                 (data (alist-get 'data json)))
+            (mapcar (lambda (m) (intern (alist-get 'id m))) data)))
+      (error nil)))
+
+  (defun my/make-llama-swap-backend ()
+    "Construct a llama-swap backend with a freshly fetched model list."
     (gptel-make-openai "llama-swap"
-      :host "localhost:6006"
+      :host my/llama-swap-host
       :protocol "http"
       :endpoint "/v1/chat/completions"
       :key "dummy"
       :stream t
-      :models '(qwen3.5-35b-heretic-mtp-mini))
-    "gptel backend for llama-swap's OpenAI-compatible endpoint.")
+      :models (or (my/llama-swap-models) '(placeholder))))
 
+  (defvar my/llama-swap-backend (my/make-llama-swap-backend)
+    "gptel backend for llama-swap's OpenAI-compatible endpoint.
+
+The `:models' slot mirrors llama-swap's `GET /v1/models' response
+at the time this backend was built.  Use
+`my/refresh-llama-swap-backend' to rebuild it from a fresh
+response.")
+
+  (defun my/refresh-llama-swap-backend ()
+    "Rebuild `my/llama-swap-backend' from a fresh `/v1/models' response.
+
+Returns the new backend object.  Call this before switching models
+so the backend's `:models' list reflects whatever llama-swap
+currently has loaded or configured."
+    (setq my/llama-swap-backend (my/make-llama-swap-backend)))
+
+  ;; ---- initial backend / model --------------------------------
   (setq gptel-backend my/deeppeek-backend)
   (setq gptel-model 'daemon)
+
+  ;; ---- disable the global system prompt -----------------------
+  ;; `gptel-system-prompt' is the user option that controls the
+  ;; default system message sent with every request.  Setting it to
+  ;; nil explicitly tells gptel to omit the system prompt entirely —
+  ;; this is the documented way to have no global system message,
+  ;; as opposed to `""' (an empty system message is still a message).
+  ;;
+  ;; However, depending on the gptel version, the actual variable
+  ;; consulted during a request is the internal
+  ;; `gptel--system-message'.  To be safe, set it to nil as well.
+  ;;
+  ;; This does NOT affect the rewrite presets: those bind
+  ;; `gptel--rewrite-directive' locally in `my/gptel-rewrite-preset'
+  ;; (which takes precedence for the duration of `gptel-rewrite'),
+  ;; and the presets that want a directive (`rewrite-explain',
+  ;; `rewrite-format-code') supply their own via that binding.
+  (setq gptel-system-prompt nil)
+  (setq gptel--system-message nil)
 
   ;; ---- fix the rewrite prompt ----------------------------------
   ;; `gptel--suffix-rewrite' (gptel-rewrite.el) builds the rewrite
@@ -284,18 +390,39 @@ per-preset model / backend / tools settings are also applied."
 (defun my/gptel-select ()
   "Pick gptel backend and model.
 
-`deeppeek / daemon default' defers site selection to the daemon's
-`--model' CLI flag.  Other entries force a specific site or backend."
+`deeppeek / *' entries route through `my/deeppeek-backend'.
+`llama-swap / *' entries route through `my/llama-swap-backend'; one
+menu item is shown per model returned by llama-swap's
+`GET /v1/models' endpoint at the moment this command runs, so
+switching between llama-swap models requires only this one command.
+
+The current backend/model pair is pre-selected when it is one of
+the menu items."
   (interactive)
-  (let* ((choices
-          `(("deeppeek / daemon default" . (,my/deeppeek-backend . daemon))
-            ("deeppeek / deepseek"       . (,my/deeppeek-backend . deepseek))
-            ("deeppeek / gemini"         . (,my/deeppeek-backend . gemini))
-            ("llama-swap / qwen"         . (,my/llama-swap-backend .
-                                             qwen3.5-35b-heretic-mtp-mini))))
-         (choice (completing-read "gptel: "
-                                  (mapcar #'car choices)
-                                  nil t)))
+  (let* ((swap-models (my/llama-swap-models))
+         (swap-backend (my/refresh-llama-swap-backend))
+         (llama-entries
+          (mapcar (lambda (m)
+                    (cons (format "llama-swap / %s" m)
+                          (cons swap-backend m)))
+                  swap-models))
+         (choices
+          (append
+           `(("deeppeek / daemon default" . (,my/deeppeek-backend . daemon))
+             ("deeppeek / deepseek"       . (,my/deeppeek-backend . deepseek))
+             ("deeppeek / gemini"         . (,my/deeppeek-backend . gemini)))
+           llama-entries))
+         (labels (mapcar #'car choices))
+         (current (cond
+                   ((eq gptel-backend my/deeppeek-backend)
+                    (format "deeppeek / %s" gptel-model))
+                   ((and swap-backend
+                         (string= (format "%s" (gptel-backend-name gptel-backend))
+                                  "llama-swap"))
+                    (format "llama-swap / %s" gptel-model))
+                   (t nil)))
+         (default (and current (member current labels) current))
+         (choice (completing-read "gptel: " labels nil t nil nil default)))
     (let ((pair (cdr (assoc choice choices))))
       (setq gptel-backend (car pair))
       (setq gptel-model (cdr pair)))
@@ -318,11 +445,29 @@ gemini.google.com)."
 (defun my/gptel-llama-swap (&optional model)
   "Switch to the llama-swap backend.
 
-MODEL defaults to `qwen3.5-35b-heretic-mtp-mini' (the model name in
-`llm/client.py' DEFAULT_LLM_MODEL)."
-  (interactive)
+With MODEL, switch to that model directly.  Interactively, prompt
+for a model returned by llama-swap's `GET /v1/models' endpoint.
+The pre-selected default is `gptel-model' if it is already one of
+the advertised models, otherwise the first model in the list.
+
+llama-swap selects its backend from the `model' field in the
+request body, so changing `gptel-model' is all that is required —
+no backend rebuild, no environment variable."
+  (interactive
+   (let* ((models (my/llama-swap-models))
+          (default (if (memq gptel-model models)
+                       gptel-model
+                     (car models))))
+     (unless models
+       (user-error "llama-swap: no models returned from GET /v1/models"))
+     (list (intern
+            (completing-read
+             "llama-swap model: "
+             (mapcar #'symbol-name models)
+             nil t nil nil (symbol-name default))))))
+  (my/refresh-llama-swap-backend)
   (setq gptel-backend my/llama-swap-backend)
-  (setq gptel-model (or model 'qwen3.5-35b-heretic-mtp-mini))
+  (setq gptel-model (or model (car (my/llama-swap-models))))
   (message "gptel: llama-swap/%s" gptel-model))
 
 (provide 'deeppeek)

@@ -74,6 +74,13 @@ by default (DEFAULT_SKIP_DUMP_FILES = True). This prevents an
 would pick up the inner FILE markers as if they were top-level files.
 Disable with `--no-skip-dump-files` if you really want to include them.
 
+Files whose basename has no extension at all (Makefile, Dockerfile,
+.gitignore, .env, LICENSE, …) are skipped by the extension filter by
+default.  Pass --include-no-extension (or set
+DEFAULT_INCLUDE_NO_EXTENSION = True) to also include them.  Extension-less
+files that are included then go through the same affix / substring /
+--exclude-file filtering as extension-bearing files.
+
 The output filename has three modes:
 
     · Default (no -o/--output), scan/offset mode: DEFAULT_OUT with the
@@ -145,6 +152,12 @@ DEFAULT_SCAN_OFFSET = None
 #   .toml     TOML
 #   ".rules", "service",
 DEFAULT_EXTENSIONS = [".py", ".sh", "yaml", ".md", ".conf", ".toml", ".js", ".el", ".json", ".area",]
+# If True, files whose basename has no extension at all (Makefile,
+# Dockerfile, .gitignore, .env, LICENSE, …) are also included.
+# Matched as an extra implicit "empty suffix" case in the extension filter,
+# so `affix`, `include_file_substrings`, `exclude_file_substrings`, and
+# `--exclude-file` all continue to apply.
+DEFAULT_INCLUDE_NO_EXTENSION = False
 DEFAULT_AFFIX      = None             # e.g. "_test" (substring matched in filename)
 DEFAULT_RECURSIVE  = False            # descend into subdirectories
 DEFAULT_TREE_ONLY  = False            # only emit the directory tree, no file contents
@@ -238,6 +251,22 @@ def normalize_ext(ext: str) -> str | None:
     if not ext.startswith("."):
         ext = "." + ext
     return ext
+
+
+def _name_matches_extension(
+    name: str, extensions: list[str], include_no_ext: bool
+) -> bool:
+    """Return True if `name` passes the extension filter.
+
+    An empty `extensions` list means "match everything" (the existing
+    behaviour).  When `include_no_ext` is true, files whose basename has
+    no suffix at all (Makefile, Dockerfile, .gitignore, …) also match.
+    """
+    if not extensions:
+        return True
+    if include_no_ext and not Path(name).suffix:
+        return True
+    return any(name.endswith(e) for e in extensions)
 
 
 def _looks_like_dump(path: Path) -> bool:
@@ -365,6 +394,7 @@ def find_files(
     exclude_file_substrings: list[str],
     recursive: bool = True,
     skip_dump_files: bool = True,
+    include_no_ext: bool = False,
     base_root: Path | None = None,
 ) -> list[Path]:
     """Walk `root` collecting files that match the filters.
@@ -373,6 +403,10 @@ def find_files(
     path that path-form exclusion patterns (`"a/b"`) are matched against.
     This lets a caller scan a subdirectory (e.g. the offset directory) while
     still interpreting such patterns relative to the original project root.
+
+    `include_no_ext`, when true, additionally accepts files whose basename
+    has no suffix at all (Makefile, Dockerfile, .gitignore, …) — they are
+    still subject to every other filter below.
     """
     if base_root is None:
         base_root = root
@@ -396,7 +430,7 @@ def find_files(
             dirnames[:] = []
 
         for name in filenames:
-            if extensions and not any(name.endswith(e) for e in extensions):
+            if not _name_matches_extension(name, extensions, include_no_ext):
                 continue
             if affix and affix not in name:
                 continue
@@ -478,6 +512,7 @@ def build_tree(
     dumped_files: list[Path],
     mark_skipped: bool = False,
     extensions: list[str] | None = None,
+    include_no_ext: bool = False,
 ) -> dict:
     """Build a nested dict describing the directory structure under `root`.
 
@@ -502,9 +537,14 @@ def build_tree(
     `--tree-from-scan` mode: the tree shows the full candidate set with
     the filtered-out files highlighted, without losing context about what
     the project actually contains.
+
+    `include_no_ext` mirrors the filter of the same name in `find_files`:
+    when true, extension-less filenames are also treated as tree candidates
+    under `mark_skipped=True`.
     """
     dumped = {Path(os.path.relpath(f, root)) for f in dumped_files}
     tree: dict = {}
+    exts = extensions or []
 
     for dirpath, dirnames, filenames in os.walk(root):
         rel_dir = Path(os.path.relpath(dirpath, root))
@@ -534,9 +574,7 @@ def build_tree(
                 # the scan's extension filter.  A `.png` or binary blob
                 # that would never be dumped is noise in the tree, not
                 # signal about what was excluded.
-                if extensions and not any(
-                    name.endswith(e) for e in extensions
-                ):
+                if not _name_matches_extension(name, exts, include_no_ext):
                     continue
                 node.setdefault(_FILES, []).append((name, False))
 
@@ -774,6 +812,20 @@ def main() -> int:
         help=("Include files whose content looks like another dump."),
     )
     parser.add_argument(
+        "--include-no-extension", dest="include_no_extension",
+        action="store_true", default=None,
+        help=("Also include files whose basename has no extension "
+              "(Makefile, Dockerfile, .gitignore, .env, LICENSE, …). "
+              "Extension-less files are still subject to the affix / "
+              "include / exclude substring filters and --exclude-file. "
+              f"(hardcoded default: {DEFAULT_INCLUDE_NO_EXTENSION})"),
+    )
+    parser.add_argument(
+        "--no-include-no-extension", dest="include_no_extension",
+        action="store_false", default=None,
+        help="Do not include extension-less files.",
+    )
+    parser.add_argument(
         "--tree-from-scan", action="store_true", default=False,
         help=("(FILE mode only) Build the DIRECTORY TREE section from a "
               "full scan of the scan root instead of the common parent "
@@ -831,6 +883,10 @@ def main() -> int:
     skip_dump_files = (
         args.skip_dump_files if args.skip_dump_files is not None
         else DEFAULT_SKIP_DUMP_FILES
+    )
+    include_no_ext = (
+        args.include_no_extension if args.include_no_extension is not None
+        else DEFAULT_INCLUDE_NO_EXTENSION
     )
 
     offset_raw = args.offset if args.offset is not None else DEFAULT_SCAN_OFFSET
@@ -912,6 +968,7 @@ def main() -> int:
             exclude_file_substrings,
             recursive,
             skip_dump_files,
+            include_no_ext=include_no_ext,
             base_root=root,
         )
         if exclude_paths:
@@ -920,6 +977,8 @@ def main() -> int:
             msg = f"No files found in '{scan_root}'"
             if extensions:
                 msg += f" with extensions {extensions}"
+            if include_no_ext:
+                msg += " (extension-less files included)"
             if affix:
                 msg += f" matching affix '{affix}'"
             if include_file_substrings:
@@ -1012,6 +1071,7 @@ def main() -> int:
                 tree_root, include_dirs, tree_exclude_dirs, files,
                 mark_skipped=args.tree_from_scan,
                 extensions=extensions if args.tree_from_scan else None,
+                include_no_ext=include_no_ext,
             )
         fh.write(render_tree(
             tree, str(tree_root),
