@@ -17,6 +17,14 @@
 // `--reuse-tab-by-name NAME` / `--fresh-tab-by-name NAME` (resolve
 // that name back to a tab id at request time).  Both handlers live
 // in bg-bind.js, next to the numeric-id ones.
+//
+// Added 2026-12-07: reload listener.  Backs the CLI's
+// `deeppeek extension reload` \u2014 hot-reloads the loaded temporary
+// addon (same primitive as about:debugging \u2192 Reload).  The
+// extension POSTs an ack (__ack: "reload") to /export BEFORE
+// calling browser.runtime.reload() so the CLI can return
+// immediately instead of sleeping a fixed grace period.  See
+// handleReload below.
 function attachHandlers(es, port) {
   const tag = `[${port}]`;
 
@@ -52,6 +60,11 @@ function attachHandlers(es, port) {
     let data = {};
     try { data = JSON.parse(e.data || "{}"); } catch (_) {}
     handleConfig(data, port);
+  });
+  es.addEventListener("reload", (e) => {
+    let data = {};
+    try { data = JSON.parse(e.data || "{}"); } catch (_) {}
+    handleReload(data, port);
   });
   es.addEventListener("request-status", (e) => {
     let data = {};
@@ -197,6 +210,28 @@ function attachHandlers(es, port) {
       s.retryAfter = Date.now() + 500;
     }
   };
+}
+
+// Reload handler: ack via POST /export so the CLI can return
+// immediately, then reload the extension.  The fetch to localhost
+// resolves in <50ms typically; .finally guarantees
+// browser.runtime.reload() runs even if the ack fails (e.g. the CLI
+// server is already gone), so we never get stuck.
+//
+// browser.runtime.reload() is the same primitive the
+// about:debugging \u2192 Reload button uses for temporary add-ons.
+// It tears down the current extension context, closing the SSE
+// connection \u2014 which is why an ack (not a disconnect signal) is
+// the right way to tell the CLI "message received".
+function handleReload(data, port) {
+  const tag = `[${port}]`;
+  const batchId = (data && data.batch_id) || "";
+  console.log(`DSX:${tag} reload requested \u2014 acking and reloading`);
+  fetch(`${baseUrl(port)}/export`, {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({__ack: "reload", batch_id: batchId}),
+  }).catch(() => {}).finally(() => browser.runtime.reload());
 }
 
 function ensureConnected(port) {

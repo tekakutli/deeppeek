@@ -5,8 +5,8 @@
 ;; Author: Tekakutli <tekakutli@gmail.com>
 ;; Maintainer: Tekakutli <tekakutli@gmail.com>
 ;; Created: December 03, 2026
-;; Modified: December 06, 2026
-;; Version: 0.7.0
+;; Modified: December 08, 2026
+;; Version: 0.9.0
 ;; Keywords: comm languages tools
 ;; Homepage: https://github.com/tekakutli/deeppeek
 ;; Package-Requires: ((emacs "24.3") (gptel "0.9"))
@@ -16,9 +16,11 @@
 ;;; Commentary:
 ;;
 ;; Two gptel backends (deeppeek daemon + llama-swap), three directives
-;; (empty / coder / writer), and eight rewrite presets with no
-;; hardcoded model.  Presets inherit whatever the daemon's --model
-;; flag is running.
+;; (empty / coder / writer), and the rewrite presets defined in the
+;; sibling file `deeppeek-rewrite-presets.el'.  That sibling file is
+;; pure data (a single `setq' form) and is reloaded automatically via
+;; `file-notify' whenever it is saved, so new presets can be added on
+;; the fly without restarting Emacs or re-evaluating this file.
 ;;
 ;; The "daemon" sentinel
 ;; ---------------------
@@ -55,10 +57,42 @@
 ;; `M-x my/gptel-select' — no Emacs variable to edit, no env var to
 ;; set, no restart required.
 ;;
+;; Preferred-model auto-selection on startup
+;; -----------------------------------------
+;; `my/llama-swap-preferred-model' names the model you want gptel
+;; switched to automatically when Emacs starts.  After init,
+;; `my/llama-swap--auto-select-preferred' is scheduled on a short
+;; timer; it queries `GET /v1/models' and, if the preferred model is
+;; advertised AND gptel is still on its initial deeppeek/daemon
+;; defaults, switches to it.  If llama-swap is unreachable or does
+;; not advertise that model, the function does nothing — the
+;; deeppeek/daemon defaults are kept, exactly as before.
+;;
+;; To run the switch manually (e.g. llama-swap came up after Emacs,
+;; or you want to reassert the preferred model), use:
+;;
+;;     M-x my/llama-swap-select-preferred
+;;
+;; Set `my/llama-swap-preferred-model' to nil to disable
+;; auto-selection entirely.
+;;
+;; Rewrite presets (sibling file)
+;; ------------------------------
+;; The presets live in `deeppeek-rewrite-presets.el', next to this
+;; file.  That file is pure data:
+;;
+;;     (setq my/deeppeek-rewrite-presets
+;;           '((NAME DIRECTIVE INSTRUCTION DESCRIPTION) ...))
+;;
+;; `my/deeppeek--on-presets-change' watches it via `file-notify' and
+;; reloads + re-registers on every save.  Editing a preset or adding
+;; a new one takes effect within a fraction of a second.
+;;
 ;; Switch entry points:
 ;;
 ;;     M-x my/gptel-llama-swap        ; prompt from GET /v1/models
 ;;     M-x my/gptel-select            ; flat menu: daemon + every swap model
+;;     M-x my/llama-swap-select-preferred ; force the preferred model
 ;;     (my/gptel-llama-swap 'foo)     ; programmatic override
 ;;
 ;;; Code:
@@ -69,71 +103,153 @@
   "gptel integration for deeppeek and llama-swap."
   :group 'tools)
 
+(defcustom my/llama-swap-preferred-model 'qwen4-35b-a3b-unbound-thinking
+  "Model to auto-select on startup if llama-swap advertises it.
 
-;;; ---- rewrite preset list ----------------------------------------
+When Emacs starts, `my/llama-swap--auto-select-preferred' queries
+llama-swap's `GET /v1/models' endpoint.  If this model is among the
+advertised models AND gptel is still on its initial defaults
+(`my/deeppeek-backend' with model `daemon'), gptel is switched to
+`my/llama-swap-backend' with this model.
+
+If the model is absent, or llama-swap is unreachable, or gptel has
+already been switched to something else, the function does nothing
+and the deeppeek/daemon defaults are kept.
+
+Set to nil to disable auto-selection."
+  :type '(choice (const :tag "Disabled" nil) symbol)
+  :group 'deeppeek)
+
+
+;;; ---- rewrite preset data ----------------------------------------
 ;;
-;; DIRECTIVE is the system message.  "" = empty (no system message).
-;; Do NOT use nil here — gptel's preset machinery warns
-;; "cannot find directive nil" when a preset's directive is nil.
-;;
-;; The 3rd field (INSTRUCTION) is applied at invocation time by
-;; `my/gptel-rewrite-preset' via a `let' binding, and is NOT passed to
-;; `gptel-make-preset' (passing :rewrite-message triggers a "setting
-;; for :rewrite-message not found" warning on some gptel builds).
-(defvar my/deeppeek-rewrite-presets
-  '((rewrite-translate-english
-     ""
-     "Translate the selected text into natural, idiomatic English. Preserve meaning, tone, and formatting (markdown, lists, code blocks, inline code). If the input is already English, return it unchanged. Output only the translation — no commentary, no explanation, no quotation marks around it."
-     "Rewrite: translate to English")
+;; The presets themselves live in `deeppeek-rewrite-presets.el'.  This
+;; file is only responsible for loading them and turning each entry
+;; into a gptel preset.  Adding or editing a preset means editing the
+;; sibling file; auto-reload is set up at the bottom of this file.
 
-    (rewrite-translate-spanish
-     ""
-     "Translate the selected text into natural, idiomatic Spanish. Preserve meaning, tone, and formatting (markdown, lists, code blocks, inline code). If the input is already Spanish, return it unchanged. Output only the translation — no commentary, no explanation, no quotation marks around it."
-     "Rewrite: translate to Spanish")
+(defvar my/deeppeek-rewrite-presets nil
+  "List of (NAME DIRECTIVE INSTRUCTION DESCRIPTION) rewrite presets.
 
-    (rewrite-summarize
-     ""
-     "Summarize the selected text in 3 to 5 sentences of plain prose. Preserve the author's intent and any concrete facts, numbers, names, and dates. Omit opinions, hedging, and filler. Do not add an introductory phrase like 'This text is about'. Output only the summary."
-     "Rewrite: summarize in 3-5 sentences")
+Loaded from `my/deeppeek-presets-file'.  Edit that file to add,
+remove, or modify presets — this file reloads it automatically on
+save.")
 
-    (rewrite-summarize-bullets
-     ""
-     "Summarize the selected text as a markdown bulleted list. One bullet per distinct idea. Each bullet under 20 words. Preserve concrete facts, numbers, and names. Order bullets by importance. Output only the list — no preamble, no closing remark."
-     "Rewrite: summarize as markdown bullet list")
+(defvar my/deeppeek-presets-file nil
+  "Path to the sibling file that defines `my/deeppeek-rewrite-presets'.
 
-    (rewrite-grammar-fix
-     ""
-     "Fix spelling, grammar, and punctuation errors in the selected text. Do not rephrase, restructure, or change word choice beyond what is strictly required for correctness. Preserve all formatting (markdown, line breaks, indentation). Output only the corrected text — no diff, no explanation of changes."
-     "Rewrite: fix spelling and grammar only")
+Computed at load time from `load-file-name' (or `buffer-file-name'
+when this file is being evaluated interactively).")
 
-    (rewrite-tighten
-     ""
-     "Rewrite the selected text to be clearer and more direct. Preserve the original meaning, tone, and technical content. Remove redundancy, filler, and hedging phrases like 'I think', 'it seems', 'just'. Output only the rewritten text."
-     "Rewrite: tighten prose, remove filler")
+(setq my/deeppeek-presets-file
+      (expand-file-name
+       "deeppeek-rewrite-presets.el"
+       (file-name-directory
+        (or load-file-name
+            buffer-file-name
+            (locate-library "deeppeek")
+            default-directory))))
 
-    (rewrite-explain
-     "You are a senior software engineer explaining code to a competent programmer who is unfamiliar with this specific codebase."
-     "Explain what the selected text or code does, step by step. Focus on purpose, data flow, and edge cases — not line-by-line syntax recitation. Keep it concise. Output plain prose; include code snippets only when illustrating a specific point."
-     "Rewrite: explain code or text step by step")
+(defvar my/deeppeek--presets-watch nil
+  "Active `file-notify' descriptor for `my/deeppeek-presets-file'.")
 
-    (rewrite-format-code
-     "You are a senior software engineer and language-aware code formatter. You receive code that may be broken, flattened, or missing indentation, and you return it reformatted to match the conventions of its language. You never add, remove, or rewrite tokens — only whitespace, line breaks, and (only when the language strictly requires it) statement terminators such as semicolons. You output only the code."
-     "Reformat the selected code so it is properly aligned and readable, as it would appear in an idiomatic, well-formatted source file. The input may come from a web page and be mangled: indentation may be missing, line breaks may be absent or in the wrong places, or the whole snippet may be flattened onto one line. Recover the structure using the syntax of the language the snippet is written in; detect the language from keywords, operators, and punctuation if it is not obvious.\n\nHard rules:\n- Do NOT add, remove, rename, or rewrite any identifiers, literals, operators, or keywords. Only whitespace and line breaks may change.\n- The only permitted non-whitespace change is adding a statement terminator (e.g. semicolon) at the end of a line where the language strictly requires it and the flattened input clearly lost it. Never remove a terminator.\n- Indent to reflect nesting, not a fixed width per level. Use the language's conventional indentation (typically 4 spaces for Python, 4 for C/C++/Java/Go, 2 for JS/TS/Ruby/Lisp, and whatever convention applies for anything else).\n- Break lines at logical statement and expression boundaries. Do not wrap long lines unless the language has a standard continuation style for that construct.\n- Keep comments attached to the code they describe and reindent them alongside it. Preserve comment markers verbatim.\n- Preserve blank lines that separate logical groups, but collapse runs of two or more consecutive blank lines to a single blank line.\n- Preserve the original string literal contents exactly, including escapes.\n- If the snippet is already well formatted, return it unchanged.\n\nOutput only the reformatted code — no markdown code fences, no explanations, no preamble, no trailing commentary."
-     "Rewrite: reformat code from web (whitespace only)"))
-  "Alist of (NAME DIRECTIVE INSTRUCTION DESCRIPTION) for rewrite presets.
+(defvar my/deeppeek--registered-presets nil
+  "Presets previously registered by `my/deeppeek--register-presets'.
 
-`DIRECTIVE' is the system message (\"\" = none, never nil);
-`INSTRUCTION' is the task prompt; `DESCRIPTION' is what
-`gptel-make-preset' shows in the menu.
+Used to unregister presets that were removed from
+`my/deeppeek-presets-file' between reloads.")
 
-This list is the single source of truth.  The `use-package gptel'
-config block below registers each entry with `gptel-make-preset', and
-`my/gptel-rewrite-preset' reads from the same list for one-step
-invocation.  Edit here, re-evaluate the file, done.")
+
+;;; ---- preset loading and auto-reload -----------------------------
+
+(defun my/deeppeek--register-presets ()
+  "Register `my/deeppeek-rewrite-presets' with gptel.
+
+Registers every entry with `gptel-make-preset', and unregisters any
+preset that this function registered previously but that no longer
+appears in the list (so removing an entry from the data file
+actually removes the preset, rather than leaving a stale copy).
+
+Safe to call on every reload; existing preset names are
+overwritten in place."
+  (let ((new-names (mapcar #'car my/deeppeek-rewrite-presets)))
+    ;; Remove presets that vanished from the data file.
+    (dolist (old my/deeppeek--registered-presets)
+      (unless (memq old new-names)
+        (setq gptel--presets (assq-delete-all old gptel--presets))))
+    ;; Register / re-register current presets.
+    (dolist (entry my/deeppeek-rewrite-presets)
+      (let ((name       (nth 0 entry))
+            (directive  (nth 1 entry))
+            (description (nth 3 entry)))
+        (gptel-make-preset name
+          :description description
+          :rewrite-directive directive)))
+    (setq my/deeppeek--registered-presets new-names)))
+
+(defun my/deeppeek--load-presets-file ()
+  "Load `my/deeppeek-presets-file' and (re)register its presets.
+
+Prefers the source `.el' even when a stale `.elc' sits next to it,
+by binding `load-prefer-newer'."
+  (unless (file-exists-p my/deeppeek-presets-file)
+    (user-error "deeppeek: presets file not found: %s"
+                my/deeppeek-presets-file))
+  (let ((load-prefer-newer t))
+    (load my/deeppeek-presets-file nil t))
+  (my/deeppeek--register-presets))
+
+(defun my/deeppeek--install-presets-watch ()
+  "Install (or reinstall) a `file-notify' watcher on the presets file.
+
+Called from `:config' and again after any save that invalidates the
+previous watch (atomic-save editors rename the file and create a new
+one at the same path, which retires the old descriptor)."
+  (require 'filenotify)
+  (when (and my/deeppeek--presets-watch
+             (file-notify-valid-p my/deeppeek--presets-watch))
+    (ignore-errors
+      (file-notify-rm-watch my/deeppeek--presets-watch)))
+  (setq my/deeppeek--presets-watch
+        (file-notify-add-watch
+         my/deeppeek-presets-file
+         '(change)
+         #'my/deeppeek--on-presets-change)))
+
+(defun my/deeppeek--on-presets-change (event)
+  "Handle `file-notify' EVENT for `my/deeppeek-presets-file'.
+
+Reloads and re-registers the presets on any write.  If the file was
+renamed or deleted (typical of atomic saves) the watch descriptor
+becomes invalid, so the watcher is reinstalled on a short delay."
+  (let ((action (nth 1 event)))
+    (when (memq action '(changed created))
+      (condition-case err
+          (progn
+            (my/deeppeek--load-presets-file)
+            (message "deeppeek: reloaded %d rewrite presets from %s"
+                     (length my/deeppeek-rewrite-presets)
+                     (file-name-nondirectory my/deeppeek-presets-file)))
+        (error
+         (message "deeppeek: preset reload failed: %s"
+                  (error-message-string err)))))
+    (when (memq action '(renamed deleted))
+      ;; Give the editor a tick to finish writing the new file, then
+      ;; reattach to whatever now lives at that path.
+      (run-at-time 0.1 nil #'my/deeppeek--install-presets-watch))))
 
 
 (use-package gptel
   :ensure t
+  ;; `:demand t' forces gptel to load during startup.  This is what
+  ;; makes the startup auto-selection below work at Emacs boot: the
+  ;; `:config' block runs at load time, and `(setq gptel-backend
+  ;; …)' / `(setq gptel-model 'daemon)' need to have taken effect
+  ;; before the auto-select timer fires.  Without `:demand t',
+  ;; `:config' runs on first `gptel-send', so the auto-select would
+  ;; be delayed until you actually try to chat — which defeats the
+  ;; point.  gptel's load cost is small.
+  :demand t
   :init
   (setq gptel-directives
         '((empty . "")
@@ -145,13 +261,20 @@ invocation.  Edit here, re-evaluate the file, done.")
            . "You are a creative writing assistant. Vivid language, concrete imagery, and a distinctive voice are encouraged. Vary sentence length and rhythm. Avoid clichés and filler adverbs. When rewriting, preserve the author's intent and voice but make the prose more alive. When the instruction asks for a specific form — poem, dialogue, scene, letter — commit to that form fully.")))
 
   :config
-  ;; ---- ensure the rewrite module is loaded ----------------------
+  ;; ---- ensure modules are loaded --------------------------------
   ;; `gptel--rewrite-directive' is defined in gptel-rewrite.el.
   ;; Without this require, `gptel-make-preset' would warn that the
   ;; directive variable is not bound.
+  ;;
+  ;; `filenotify' is the library that defines `file-notify-add-watch'
+  ;; and friends.  Doom's startup does not autoload them early enough
+  ;; for our `:config' block, so require it explicitly here.  Note the
+  ;; spelling: the library is `filenotify' (one word, no hyphen) —
+  ;; there is no `file-notify' library.
   (require 'gptel-rewrite)
   (require 'url)
   (require 'json)
+  (require 'filenotify)
 
   ;; ---- deeppeek backend ---------------------------------------
   (defvar my/deeppeek-backend
@@ -233,6 +356,65 @@ currently has loaded or configured."
   ;; ---- initial backend / model --------------------------------
   (setq gptel-backend my/deeppeek-backend)
   (setq gptel-model 'daemon)
+
+  ;; ---- preferred-model auto-selection -------------------------
+  ;; Defined here (rather than at top level) so it can reference
+  ;; `my/deeppeek-backend' and `my/llama-swap-backend' directly
+  ;; without an extra `with-eval-after-load' dance.
+  (defun my/llama-swap--auto-select-preferred (&optional force)
+    "Switch to `my/llama-swap-preferred-model' if llama-swap offers it.
+
+Without FORCE, does nothing when gptel has already been switched
+away from its initial deeppeek/daemon defaults — this preserves a
+manual choice made between startup and this function's timer
+firing, or during a `M-x doom/reload'.
+
+Does nothing when `my/llama-swap-preferred-model' is nil,
+llama-swap is unreachable, or the preferred model is not in
+`GET /v1/models'.
+
+FORCE non-nil skips the defaults guard — useful when llama-swap
+came up after Emacs and you want to reassert the preferred model."
+    (when my/llama-swap-preferred-model
+      (let ((on-defaults (and (eq gptel-backend my/deeppeek-backend)
+                              (eq gptel-model 'daemon)))
+            (models (my/llama-swap-models)))
+        (when (and models
+                   (memq my/llama-swap-preferred-model models)
+                   (or force on-defaults))
+          (my/refresh-llama-swap-backend)
+          (setq gptel-backend my/llama-swap-backend)
+          (setq gptel-model my/llama-swap-preferred-model)
+          (message "gptel: llama-swap/%s (auto-selected)"
+                   gptel-model)))))
+
+  (defun my/llama-swap-select-preferred ()
+    "Force gptel onto `my/llama-swap-preferred-model' if llama-swap offers it.
+
+Unlike the startup auto-selection, this ignores gptel's current
+backend/model, so it works even after you have manually switched
+to something else.  Signals a `user-error' when the model is not
+advertised or llama-swap is unreachable, so you can tell the
+difference between \"not now\" and \"will never happen this
+session\"."
+    (interactive)
+    (unless my/llama-swap-preferred-model
+      (user-error "my/llama-swap-preferred-model is nil"))
+    (let ((models (my/llama-swap-models)))
+      (cond
+       ((null models)
+        (user-error "llama-swap: no models returned from GET /v1/models"))
+       ((not (memq my/llama-swap-preferred-model models))
+        (user-error "llama-swap does not advertise %s (available: %s)"
+                    my/llama-swap-preferred-model
+                    (mapconcat #'symbol-name models ", ")))
+       (t
+        (my/llama-swap--auto-select-preferred t)))))
+
+  ;; Schedule one deferred attempt.  Short enough that it feels
+  ;; instant when llama-swap is up, long enough that the first frame
+  ;; is not blocked on an HTTP round-trip when it is not.
+  (run-at-time 0.5 nil #'my/llama-swap--auto-select-preferred)
 
   ;; ---- disable the global system prompt -----------------------
   ;; `gptel-system-prompt' is the user option that controls the
@@ -332,24 +514,9 @@ arguments."
   (advice-add 'gptel-request :around
               #'my/gptel-request--fix-rewrite-prompt)
 
-  ;; ---- register rewrite presets -------------------------------
-  ;; `my/deeppeek-rewrite-presets' is defined above the `use-package'
-  ;; form, so it's in scope here regardless of when Doom evaluates
-  ;; `:config'.  The `require' above guarantees that
-  ;; `gptel--rewrite-directive' is bound before the loop runs.
-  ;;
-  ;; We register with `:rewrite-directive' only.  The instruction is
-  ;; applied at invocation time by `my/gptel-rewrite-preset', which
-  ;; binds `gptel--rewrite-message' via `let'.  Passing
-  ;; `:rewrite-message' to `gptel-make-preset' causes a "setting for
-  ;; :rewrite-message not found" warning on some gptel builds.
-  (dolist (entry my/deeppeek-rewrite-presets)
-    (let ((name (nth 0 entry))
-          (directive (nth 1 entry))
-          (description (nth 3 entry)))
-      (gptel-make-preset name
-        :description description
-        :rewrite-directive directive))))
+  ;; ---- load presets and arm the auto-reload watcher -----------
+  (my/deeppeek--load-presets-file)
+  (my/deeppeek--install-presets-watch))
 
 
 ;;; ---- one-step rewrite invocation ---------------------------------
@@ -447,17 +614,21 @@ gemini.google.com)."
 
 With MODEL, switch to that model directly.  Interactively, prompt
 for a model returned by llama-swap's `GET /v1/models' endpoint.
-The pre-selected default is `gptel-model' if it is already one of
-the advertised models, otherwise the first model in the list.
+The pre-selected default is, in order of preference: `gptel-model'
+if it is already advertised, `my/llama-swap-preferred-model' if it
+is advertised, otherwise the first model in the list.
 
 llama-swap selects its backend from the `model' field in the
 request body, so changing `gptel-model' is all that is required —
 no backend rebuild, no environment variable."
   (interactive
    (let* ((models (my/llama-swap-models))
-          (default (if (memq gptel-model models)
-                       gptel-model
-                     (car models))))
+          (default (cond
+                    ((memq gptel-model models) gptel-model)
+                    ((and my/llama-swap-preferred-model
+                          (memq my/llama-swap-preferred-model models))
+                     my/llama-swap-preferred-model)
+                    (t (car models)))))
      (unless models
        (user-error "llama-swap: no models returned from GET /v1/models"))
      (list (intern

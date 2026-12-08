@@ -18,12 +18,19 @@ const CONTEXT_MENU_IMAGE_ACTIONS = {
     questionPrompts: [],
   },
   "translate": {
-      title: "Translate",
-      nativeScript: "translate",
-      contexts: ["image"],
-      defaultPrompt: "",
-      questionPrompts: [],
-    },
+    title: "Translate",
+    nativeScript: "translate",
+    contexts: ["image"],
+    defaultPrompt: "",
+    questionPrompts: [],
+  },
+  "comfy_image": {
+    title: "ComfyUI img2img…",
+    nativeScript: "comfy_image",
+    contexts: ["image"],
+    defaultPrompt: "",
+    questionPrompts: [],
+  },
 };
 
 function _guessDownloadFilename(imageUrl) {

@@ -188,9 +188,10 @@ DEFAULT_EXCLUDE_DIRS = [
     'docker', 'website',
     # "daemon", "prompts", "capture",
     # "room", "shared",
-    "kritomatic_xremap", "other_scripts",
     "data/comfy_panel/history/",
-    # "src/kritomatic",
+    "data/",
+    # "kritomatic_xremap", "other_scripts",
+    "src/kritomatic",
 ]
 
 # Directories to hide from the DIRECTORY TREE. Same matching rules as
@@ -202,7 +203,7 @@ DEFAULT_TREE_EXCLUDE_DIRS = [".git", "__pycache__", ".venv", "venv", "node_modul
                              'playgrounds',
                              'docker', 'website',
                              "target", "release",
-                             "kritomatic_xremap", "other_scripts",
+                             # "kritomatic_xremap", "other_scripts",
                              # "data/comfy_panel", "other_scripts/room/leader_optimizer",
 ]
 
@@ -229,7 +230,7 @@ DEFAULT_INCLUDE_FILE_SUBSTRINGS = []
 
 # Filename substrings blacklist: if a filename contains ANY of these, the
 # file is skipped.
-DEFAULT_EXCLUDE_FILE_SUBSTRINGS = [".aider.model.metadata.json", ".aider.chat.history.md","project_dump", 'EMISSION', 'README.md','last.md',]
+DEFAULT_EXCLUDE_FILE_SUBSTRINGS = [".aider.model.metadata.json", ".aider.chat.history.md","project_dump", 'EMISSION', 'README.md','last.md', 'comfy']
 # ---------------------------------------------------------------------------
 
 HEADER = "=" * 70

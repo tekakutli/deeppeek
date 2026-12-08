@@ -1,5 +1,5 @@
 """`deeppeek extension` — install / update / status / build / dev /
-uninstall / watchdog."""
+reload / uninstall / watchdog."""
 import argparse
 from pathlib import Path
 
@@ -28,6 +28,13 @@ def register(sub: argparse._SubParsersAction) -> None:
 
     ed = esub.add_parser("dev", help="Print about:debugging instructions")
     ed.set_defaults(func=_dev)
+
+    er = esub.add_parser(
+        "reload",
+        help="Hot-reload the loaded temporary addon "
+             "(equivalent to about:debugging \u2192 Reload)",
+    )
+    er.set_defaults(func=_reload)
 
     eun = esub.add_parser("uninstall", help="Remove the extension from Zen")
     eun.add_argument("--profile")
@@ -82,6 +89,11 @@ def _build(args) -> int:
 def _dev(args) -> int:
     from ..extension.dev import print_dev_instructions
     return print_dev_instructions()
+
+
+def _reload(args) -> int:
+    from ..extension.reload import reload_extension
+    return reload_extension()
 
 
 def _uninstall(args) -> int:
