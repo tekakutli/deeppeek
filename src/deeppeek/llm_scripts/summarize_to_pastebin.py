@@ -35,6 +35,7 @@ _INSTRUCTION = (
     "verbatim when they matter to the summary.\n"
     "- Return ONLY the summary. No preamble, no explanation, "
     "no surrounding quotes, no markdown fences.\n"
+    "- Keep it a short single sentence.\n"
 )
 
 _OPEN = "<<<BEGIN_TEXT>>>"

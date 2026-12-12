@@ -1,32 +1,38 @@
 // =====================================================================
 // bg-contextmenu-image.js — image context-menu helpers for DeepSeek
 // =====================================================================
+//
+// Image-action registry.  The KEY of each entry is the
+// llm_scripts/<name>.py module name — there is no separate
+// `nativeScript` field.  The click dispatcher in bg-contextmenu.js
+// strips "deeppeek-" from the menu ID to recover this key and uses it
+// as both the action lookup and the native-host action name.
+//
+// `defaultPrompt` / `questionPrompts` are consumed only by the
+// caption/comfy scripts' GUI pre-select logic (see the Python side);
+// they are not sent as the "action" field.
 
 const CONTEXT_MENU_IMAGE_ACTIONS = {
   "caption_image": {
     title: "Caption image",
-    nativeScript: "caption_image",
     contexts: ["image"],
     defaultPrompt: "",
     questionPrompts: [],
   },
   "caption_and_translate_image": {
     title: "Caption + translate",
-    nativeScript: "caption_and_translate_image",
     contexts: ["image"],
     defaultPrompt: "",
     questionPrompts: [],
   },
   "translate": {
     title: "Translate",
-    nativeScript: "translate",
     contexts: ["image"],
     defaultPrompt: "",
     questionPrompts: [],
   },
   "comfy_image": {
     title: "ComfyUI img2img…",
-    nativeScript: "comfy_image",
     contexts: ["image"],
     defaultPrompt: "",
     questionPrompts: [],

@@ -37,11 +37,12 @@
 //
 // Adding a new action
 // -------------------
-// Append to CONTEXT_MENU_ACTIONS:
+// Append to CONTEXT_MENU_ACTIONS.  The KEY is the llm_scripts/<name>.py
+// module name — that is the only string you need to supply; there is
+// no separate `nativeScript` field to keep in sync with it.
 //
 //   "my_action": {
 //     title: "My action",
-//     nativeScript: "my_action",       // llm_scripts/<name>.py
 //   }
 //
 // No JS prompt, no JS sink, no alsoClipboard.  The .py owns all of
@@ -64,22 +65,26 @@ const _IMAGE_ACTIONS =
 const CONTEXT_MENU_ACTIONS = {
   "retrieve_paths_clipboard": {
     title: "Retrieve paths",
-    nativeScript: "retrieve_paths_clipboard",
     contexts: ["selection"],
   },
   "translate_or_fix_clipboard": {
     title: "Translate / fix English",
-    nativeScript: "translate_or_fix_clipboard",
     contexts: ["selection"],
   },
   "summarize_to_pastebin": {
     title: "Summarize",
-    nativeScript: "summarize_to_pastebin",
+    contexts: ["selection"],
+  },
+  "extract_element_names": {
+    title: "Extract Element Names",
     contexts: ["selection"],
   },
   "send_as_is": {
     title: "Send As Is",
-    nativeScript: "send_as_is",
+    contexts: ["selection"],
+  },
+  "select_model": {
+    title: "Select Model",
     contexts: ["selection"],
   },
   ..._IMAGE_ACTIONS,
@@ -150,7 +155,10 @@ async function _callNativeHost(scriptName, text, extra = {}) {
 async function _tryNativeHost(action, actionId, text, tabId, t0, extra = {}) {
   let resp;
   try {
-    resp = await _callNativeHost(action.nativeScript, text, extra);
+    // actionId IS the llm_scripts/<name>.py module name; the registry
+    // key is the single source of truth (no separate `nativeScript`
+    // field to drift out of sync).
+    resp = await _callNativeHost(actionId, text, extra);
   } catch (err) {
     console.error(
       `[DSX:ctx] ${actionId}: native host unavailable:`, err);

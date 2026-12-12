@@ -143,6 +143,59 @@ def ensure_requests_available() -> None:
 
 
 # ============================================
+# VENV BOOTSTRAP (mirror of nautilus_scripts/comfy.py)
+# ============================================
+#
+# `comfy_workflow_to_api_converter.py` shells out to `comfy`, the
+# console script from comfy-cli. That tool lives in the project's
+# venv, several directories above SCRIPTS_DIR. The browser-side
+# native host runs under the system python with the system PATH, so
+# the venv is invisible to the converter's `shutil.which("comfy")`
+# fallback. Nautilus does not hit this because nautilus_scripts/comfy.py
+# walks up from its own location and prepends the venv's bin/ to PATH
+# at import time. We do the same here, anchored on SCRIPTS_DIR (where
+# the converter lives) rather than on this file — _comfy_common.py is
+# several trees away from the venv.
+#
+# We do NOT add site-packages to sys.path: this module uses system
+# gi / system requests, and letting a venv shadow those would be
+# surprising. The venv only needs to provide the `comfy` executable;
+# its own deps resolve via its own shebang.
+
+_VENV_DIR_NAMES = (".venv", "venv", "env")
+_venv_bootstrapped = False
+
+
+def _bootstrap_comfy_venv() -> None:
+    """Prepend the project venv's bin/ to PATH if a `comfy` executable is found.
+
+    Walks up from SCRIPTS_DIR looking for `.venv` / `venv` / `env`
+    directories that contain an executable `comfy`. Idempotent; safe
+    no-op if no venv is present.
+    """
+    global _venv_bootstrapped
+    if _venv_bootstrapped:
+        return
+    _venv_bootstrapped = True
+
+    for parent in (SCRIPTS_DIR, *SCRIPTS_DIR.parents):
+        for name in _VENV_DIR_NAMES:
+            candidate = parent / name
+            bin_dir = candidate / "bin"
+            if not bin_dir.is_dir():
+                continue
+            exe = bin_dir / "comfy"
+            if not (exe.is_file() and os.access(str(exe), os.X_OK)):
+                continue
+            bin_str = str(bin_dir)
+            path_parts = os.environ.get("PATH", "").split(os.pathsep)
+            if bin_str not in path_parts:
+                os.environ["PATH"] = bin_str + os.pathsep + os.environ.get("PATH", "")
+            os.environ.setdefault("VIRTUAL_ENV", str(candidate))
+            return
+
+
+# ============================================
 # MODULE LOADING
 # ============================================
 
@@ -155,6 +208,7 @@ def _ensure_scripts_on_path() -> None:
 def load_comfy_bridge():
     """Load comfy_bridge.py as a module."""
     ensure_requests_available()
+    _bootstrap_comfy_venv()
     _ensure_scripts_on_path()
     spec = importlib.util.spec_from_file_location(
         "kritomatic_comfy_bridge", str(COMFY_BRIDGE_PATH)
@@ -175,6 +229,7 @@ def load_comfy_server():
     scripts dir is on sys.path when we exec it.
     """
     ensure_requests_available()
+    _bootstrap_comfy_venv()
     _ensure_scripts_on_path()
     spec = importlib.util.spec_from_file_location(
         "kritomatic_comfy_server", str(COMFY_SERVER_PATH)

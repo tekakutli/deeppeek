@@ -16,6 +16,8 @@ from .client import (
     DEFAULT_LLM_MODEL,
     DEFAULT_LLM_TIMEOUT,
     DEFAULT_PROBE_TIMEOUT,
+    set_default_model,
+    get_default_model,
 )
 
 __all__ = [
@@ -24,4 +26,6 @@ __all__ = [
     "DEFAULT_LLM_MODEL",
     "DEFAULT_LLM_TIMEOUT",
     "DEFAULT_PROBE_TIMEOUT",
+    "set_default_model",
+    "get_default_model",
 ]

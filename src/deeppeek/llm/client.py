@@ -34,6 +34,31 @@ extension's Options page overrides it at runtime (via
 `browser.storage.local.llmModel`, which `bg-contextmenu.js` reads
 on every click).
 
+Model override persistence (2026-12-12)
+---------------------------------------
+Besides the per-invocation `--model` flag and the extension's
+`browser.storage.local.llmModel`, the effective *default* model can
+be set at runtime by a GUI (`llm_scripts/select_model`) and shared
+by every deeppeek process (CLI, editor framework, native host)
+within the login session.  Resolution ladder (highest wins):
+
+    1. LLMClient(model="…") / client.model = "…"   (explicit)
+    2. DEEPPEEK_LLM_MODEL environment variable
+    3. runtime-file override  →  $XDG_RUNTIME_DIR/deeppeek/model_override
+    4. DEFAULT_LLM_MODEL                           (last resort)
+
+The runtime file lives under `$XDG_RUNTIME_DIR` (fallback: `/tmp`),
+so it is wiped by `pam_systemd` on logout — it survives browser
+restarts, daemon restarts, and tab reloads, but not a reboot.
+That is intentional: the dropdown is a *session* setting, not a
+configuration file.  `set_default_model(None)` clears it.
+
+The `LLMClient.model` attribute is now a property that re-reads
+the ladder on every access, so a long-lived client (daemon,
+editor framework) observes a dropdown change *after* construction.
+`_cache_path` hashes `self.model`, so different override models
+produce distinct cache entries automatically.
+
 Tab hints (2026-11-23)
 ----------------------
 `call()` accepts an optional `deeppeek_hints` dict that is merged
@@ -83,6 +108,7 @@ because native-host stderr is invisible to the extension user.
 
 import hashlib
 import json
+import os
 import socket
 import sys
 import time
@@ -106,7 +132,8 @@ DEFAULT_LLM_URL = "http://localhost:6006/v1/chat/completions"
 # a web-chat routing key.  See "Model-name namespace" in the module
 # docstring.
 # DEFAULT_LLM_MODEL = "qwen3.5-35b-heretic-mtp-mini"
-DEFAULT_LLM_MODEL = "deepseek"
+# DEFAULT_LLM_MODEL = "deepseek"
+DEFAULT_LLM_MODEL = "qwen4-35b-a3b-unbound-non-thinking"
 
 # Per-call timeout in seconds.  None = no timeout — wait however long the
 # model needs for cold-start + generation.
@@ -116,6 +143,58 @@ DEFAULT_LLM_TIMEOUT = None
 # the first probe doesn't false-negative.  A truly-down endpoint still
 # fails fast because the TCP connect is refused immediately.
 DEFAULT_PROBE_TIMEOUT = 180
+
+
+# ---------------------------------------------------------------------------
+# Model override persistence
+# ---------------------------------------------------------------------------
+#
+# A runtime-file override lets a GUI (`llm_scripts/select_model`) change
+# the effective default model for the whole login session — visible to
+# every deeppeek process (CLI, editor framework, native host) — without
+# persisting across reboots and without a config file.
+#
+# Priority:  explicit ctor/property > DEEPPEEK_LLM_MODEL env >
+#            runtime file > DEFAULT_LLM_MODEL
+
+_RUNTIME_DIR = Path(
+    os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+) / "deeppeek"
+_MODEL_OVERRIDE_PATH = _RUNTIME_DIR / "model_override"
+
+
+def set_default_model(model: Optional[str]) -> None:
+    """Set or clear the effective default-model override.
+
+    Pass None to clear.  Silent on missing file when clearing.
+    Writes a runtime file that every deeppeek process resolves
+    through `get_default_model()`; no config file is touched, and
+    the override is wiped on logout by `pam_systemd`.
+    """
+    if model is None:
+        try:
+            _MODEL_OVERRIDE_PATH.unlink()
+        except FileNotFoundError:
+            pass
+        return
+    _RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    _MODEL_OVERRIDE_PATH.write_text(model.strip() + "\n")
+
+
+def get_default_model() -> str:
+    """Resolve the effective default model.
+
+    `DEEPPEEK_LLM_MODEL` env var wins (escape hatch for CI / one-off
+    runs).  Otherwise a runtime-file override beats `DEFAULT_LLM_MODEL`.
+    """
+    env = os.environ.get("DEEPPEEK_LLM_MODEL")
+    if env and env.strip():
+        return env.strip()
+    try:
+        override = _MODEL_OVERRIDE_PATH.read_text().strip()
+    except OSError:
+        override = ""
+    return override or DEFAULT_LLM_MODEL
 
 
 def _http_error_body(e: urllib.error.HTTPError) -> str:
@@ -147,14 +226,19 @@ def _describe_network_error(reason, url: str, timeout) -> str:
 
 class LLMClient:
     def __init__(self, url: str = DEFAULT_LLM_URL,
-                 model: str = DEFAULT_LLM_MODEL,
+                 model: Optional[str] = None,
                  cache_dir: Optional[Path] = None,
                  max_calls: Optional[int] = None,
                  timeout: Optional[int] = DEFAULT_LLM_TIMEOUT,
                  stream: bool = True,
                  api_key: Optional[str] = None):
         self.url = url
-        self.model = model
+        # Explicit override, or None to resolve dynamically via the
+        # `model` property below.  Do NOT collapse this into a plain
+        # attribute: the property is what lets a long-lived client
+        # (daemon, editor framework) see a runtime override set *after*
+        # construction.
+        self._explicit_model = model
         self.cache_dir = cache_dir
         self.max_calls = max_calls
         self.timeout = timeout
@@ -169,6 +253,23 @@ class LLMClient:
         self.calls_refused = 0
         if cache_dir:
             cache_dir.mkdir(parents=True, exist_ok=True)
+
+    @property
+    def model(self) -> str:
+        """Effective model for this client.
+
+        Explicit (`LLMClient(model="...")` or `client.model = "..."`)
+        wins.  Otherwise resolves dynamically so an override set
+        *after* construction still takes effect — important for
+        long-lived clients that outlive the dropdown click.  See the
+        "Model override persistence" section in the module docstring
+        for the full priority ladder.
+        """
+        return self._explicit_model or get_default_model()
+
+    @model.setter
+    def model(self, value: Optional[str]) -> None:
+        self._explicit_model = value
 
     def _auth_header(self) -> Optional[str]:
         if not self.api_key:
