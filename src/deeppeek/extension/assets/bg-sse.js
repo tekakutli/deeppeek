@@ -25,6 +25,12 @@
 // calling browser.runtime.reload() so the CLI can return
 // immediately instead of sleeping a fixed grace period.  See
 // handleReload below.
+//
+// Added 2026-12-22: get-selected-tabs listener.  Backs the CLI's
+// `deeppeek tabs` command.  Read-only query returning the currently
+// highlighted tabs (multi-selection or the single active tab).  No
+// domain filter — general-purpose tab-URL retrieval.  Handler lives
+// in bg-bind.js next to handleGetActiveTab.
 function attachHandlers(es, port) {
   const tag = `[${port}]`;
 
@@ -80,6 +86,11 @@ function attachHandlers(es, port) {
     let data = {};
     try { data = JSON.parse(e.data || "{}"); } catch (_) {}
     handleGetActiveTab(data, port);
+  });
+  es.addEventListener("get-selected-tabs", (e) => {
+    let data = {};
+    try { data = JSON.parse(e.data || "{}"); } catch (_) {}
+    handleGetSelectedTabs(data, port);
   });
   es.addEventListener("navigate-tab", (e) => {
     let data = {};

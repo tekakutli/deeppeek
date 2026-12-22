@@ -49,6 +49,14 @@
 //      interactive `deeppeek pipe` / `type` / `enter` behave
 //      exactly as before.
 //
+//   6. Handle the `get-selected-tabs` SSE event (added 2026-12-22).
+//      Read-only query for `deeppeek tabs` — returns the currently
+//      highlighted tabs (the focused tab, or the full multi-selection
+//      from Ctrl+click / Shift+click).  Unlike get-active-tab, no
+//      domain filter is applied: this is a general-purpose tab-URL
+//      retrieval utility, not a chat-tab finder.  Never opens,
+//      closes, navigates, or mutates any tab.
+//
 // Design rationale (paraphrased from the CLI-side docstring):
 //
 //   - `tabs.query({active: true, currentWindow: true})` requires the
@@ -262,6 +270,71 @@ async function handleGetActiveTab(data, port) {
   console.log(`DSX:${tag} get-active-tab result:`, result);
   await postAck(port, {
     __ack: "get-active-tab", batch_id: batchId, result,
+  });
+}
+
+// get-selected-tabs — read-only query for `deeppeek tabs`.
+//
+// Returns the currently-selected (highlighted) tabs.  In Firefox:
+//
+//   · `highlighted: true` matches the focused tab when only one tab
+//     is highlighted, AND every tab in a Ctrl+click / Shift+click
+//     multi-selection.  The focused one additionally has
+//     `active: true`.
+//
+// Scope, driven by two flags in the event payload:
+//
+//   active_only=true   → just the single active tab in the current
+//                        window (shortcut for the single-tab case
+//                        even when the user has a multi-selection)
+//   all_windows=true   → highlighted tabs across every window
+//   (default)          → highlighted tabs in the current window
+//
+// No domain filter is applied.  `handleGetActiveTab` above filters
+// to SUPPORTED_DOMAINS because it backs chat-tab pinning; this
+// handler is a general-purpose tab-URL retrieval utility and returns
+// whatever the user has highlighted, chat site or not.
+//
+// Never opens, closes, navigates, or mutates any tab.
+async function handleGetSelectedTabs(data, port) {
+  const batchId = data.batch_id;
+  const tag = `[${port}]`;
+  const activeOnly = !!data.active_only;
+  const allWindows = !!data.all_windows;
+
+  let query;
+  if (activeOnly) {
+    query = { active: true, currentWindow: true };
+  } else if (allWindows) {
+    query = { highlighted: true };
+  } else {
+    query = { highlighted: true, currentWindow: true };
+  }
+
+  let result;
+  try {
+    const tabs = await browser.tabs.query(query);
+    result = {
+      success: true,
+      tabs: tabs.map(t => ({
+        tab_id: t.id,
+        url: t.url || null,
+        title: t.title || null,
+        active: !!t.active,
+        window_id: t.windowId,
+        cookie_store_id: t.cookieStoreId || null,
+      })),
+    };
+  } catch (err) {
+    result = {
+      success: false,
+      reason: `tabs.query threw: ${err.message || err}`,
+    };
+  }
+
+  console.log(`DSX:${tag} get-selected-tabs result:`, result);
+  await postAck(port, {
+    __ack: "get-selected-tabs", batch_id: batchId, result,
   });
 }
 
